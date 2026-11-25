@@ -1,0 +1,576 @@
+## Tables with box borders, column fitting and cell wrapping
+## (Leaf's `markdown/tables.rs` and `table_layout.rs`).
+
+use pkg.cmark.Alignment
+use std.num.Integer
+use pkg.latex.to_unicode
+use pkg.style.{BOLD, CROSSED_OUT, ITALIC, Line, Span, Style, UNDERLINED}
+use pkg.theme.MarkdownTheme
+use pkg.width.{clusters, display_width, expand_tabs}
+use super.inline.{HtmlKind, Segment, dec, inc, split_marker_segments}
+
+@derive(Eq, Debug)
+pub struct CellStyle:
+    pub bold: u8 = 0
+    pub italic: u8 = 0
+    pub strike: u8 = 0
+    pub underline: u8 = 0
+    pub link: bool = false
+
+impl CellStyle:
+    pub fn modifiers(&self) -> u16:
+        let m: u16 = 0
+        if self.bold > 0:
+            m = m | BOLD()
+        if self.italic > 0:
+            m = m | ITALIC()
+        if self.strike > 0:
+            m = m | CROSSED_OUT()
+        if self.underline > 0:
+            m = m | UNDERLINED()
+        m
+
+## A piece of cell content; `adj` means it touches the previous piece with no space.
+@derive(Eq, Debug)
+pub enum Frag:
+    Text(text: string, style: CellStyle, adj: bool)
+    Code(text: string, adj: bool)
+    InlineMath(text: string, adj: bool)
+    LinkMarker(style: CellStyle)
+    Mark(text: string, adj: bool)
+    HardBreak
+
+fn rendered_text(frag: &Frag, marker: string) -> string:
+    match *frag:
+        .Text(t, _, _) => t
+        .Code(t, _) => t
+        .Mark(t, _) => t
+        .InlineMath(t, _) => to_unicode(t)
+        .LinkMarker(_) => marker
+        .HardBreak => ""
+
+fn frag_width(frag: &Frag, marker: string) -> usize:
+    w := display_width(rendered_text(frag, marker))
+    match *frag:
+        .Text(_, _, _) => w
+        .LinkMarker(_) => w
+        .HardBreak => 0
+        _ => w + 2
+
+fn is_text(frag: &Frag) -> bool:
+    match *frag:
+        .Text(_, _, _) => true
+        _ => false
+
+fn frags_width(frags: &List[Frag], marker: string) -> usize:
+    let total = 0
+    for f in frags:
+        total += frag_width(&f, marker)
+    total
+
+fn min_cell_width(frags: &List[Frag], marker: string) -> usize:
+    let best = 4
+    for f in frags:
+        text := rendered_text(&f, marker)
+        let w = 0
+        if is_text(&f):
+            for word in text.split_whitespace():
+                ww := display_width(word)
+                if ww > w:
+                    w = ww
+            if w > 12:
+                w = 12
+        else:
+            dw := display_width(text)
+            w = (if dw > 12: 12 else: dw) + 2
+        if w > best:
+            best = w
+    best
+
+fn available_width(cols: usize, render_width: usize) -> usize:
+    border := 3 * cols + 1
+    avail := if render_width > border: render_width - border else: 0
+    if avail > cols: avail else: cols
+
+fn sum(xs: &List[usize]) -> usize:
+    let total = 0
+    for x in xs:
+        total += x
+    total
+
+fn cap_widths(widths: &mut List[usize], render_width: usize) -> void:
+    cols := widths.len()
+    if cols == 0:
+        return
+    avail := available_width(cols, render_width)
+    max_col := if avail / cols > 1: avail / cols else: 1
+    need := *widths
+    for i in 0..cols:
+        if widths[i] > max_col:
+            widths[i] = max_col
+    total := sum(widths)
+    surplus := if avail > total: avail - total else: 0
+    let demand = 0
+    for i in 0..cols:
+        if need[i] > widths[i]:
+            demand += 1
+    if surplus == 0 || demand == 0:
+        return
+    share := surplus / demand
+    rem := surplus % demand
+    let k = 0
+    for i in 0..cols:
+        if need[i] > widths[i]:
+            want := need[i] - widths[i]
+            give := share + (if k < rem: 1 else: 0)
+            widths[i] += if give < want: give else: want
+            k += 1
+
+fn fit_widths(widths: &mut List[usize], mins: &List[usize], render_width: usize) -> void:
+    cols := widths.len()
+    if cols == 0:
+        return
+    avail := available_width(cols, render_width)
+    if sum(mins) >= avail:
+        let mut out: List[usize] = [for _ in 0..cols => 1]
+        let remaining = if avail > cols: avail - cols else: 0
+        # stable sort of column indices by min width, largest first
+        let mut order: List[usize] = [for i in 0..cols => i]
+        order.sort_by_key(fn(i): usize::max_value() - mins[*i])
+        for idx in order:
+            if remaining == 0:
+                break
+            m := mins[idx]
+            extra0 := if m > 0: m - 1 else: 0
+            extra := if extra0 < remaining: extra0 else: remaining
+            out[idx] += extra
+            remaining -= extra
+        *widths = out
+        return
+    while sum(widths) > avail:
+        let best: usize? = .None
+        let best_w = 0
+        for i in 0..cols:
+            if widths[i] > mins[i] && (best.is_none() || widths[i] >= best_w):
+                best = .Some(i)
+                best_w = widths[i]
+        let .Some(i) = best else: break
+        widths[i] -= 1
+
+fn space_frag() -> Frag: .Text(" ", CellStyle {}, false)
+
+fn rebuild(frag: &Frag, text: string) -> Frag:
+    match *frag:
+        .InlineMath(_, _) => .InlineMath(text, false)
+        .Mark(_, _) => .Mark(text, false)
+        _ => .Code(text, false)
+
+fn is_marker(frag: &Frag) -> bool:
+    match *frag:
+        .LinkMarker(_) => true
+        _ => false
+
+fn break_row(lines: &mut List[List[Frag]], current: &mut List[Frag], marker: string) -> usize:
+    let carried: Frag? = .None
+    if current.len() > 1 && is_marker(&current[current.len() - 1]):
+        carried = current.pop()
+        if current.len() > 0 && current[current.len() - 1] == space_frag():
+            _ := current.pop()
+    lines.push(*current)
+    current.clear()
+    match carried:
+        .Some(f) => current.push(f)
+        .None => pass
+    frags_width(current, marker)
+
+fn wrap_cell(frags: &List[Frag], width: usize, marker: string) -> List[List[Frag]]:
+    if width == 0 || frags.is_empty():
+        return [[]]
+    let mut lines: List[List[Frag]] = []
+    let mut current: List[Frag] = []
+    let cur_w = 0
+    let glue = false
+    for frag in frags:
+        match frag:
+            .Text(t, style, adj) =>
+                expanded := expand_tabs(t, 0)
+                let first_word = true
+                for word in expanded.split_whitespace():
+                    ww := display_width(word)
+                    if ww > width:
+                        only_marker := current.is_empty() || (current.len() == 1 && is_marker(&current[0]))
+                        if !only_marker:
+                            cur_w = break_row(&mut lines, &mut current, marker)
+                        glue = false
+                        first_word = false
+                        let chunk = ""
+                        let chunk_w = cur_w
+                        for (cluster, cw) in clusters(word):
+                            if chunk_w + cw > width && !chunk.is_empty():
+                                let mut row = current
+                                current.clear()
+                                row.push(.Text(chunk, style, false))
+                                lines.push(row)
+                                chunk = ""
+                                chunk_w = 0
+                            chunk = chunk + cluster
+                            chunk_w += cw
+                        if !chunk.is_empty():
+                            current.push(.Text(chunk, style, false))
+                            cur_w = chunk_w
+                        continue
+                    suppress := adj && first_word
+                    first_word = false
+                    needs_sep := cur_w > 0 && !glue && !suppress
+                    glue = false
+                    sep := if needs_sep: 1 else: 0
+                    if cur_w + sep + ww > width && cur_w > 0:
+                        cur_w = break_row(&mut lines, &mut current, marker)
+                    else if needs_sep:
+                        current.push(space_frag())
+                        cur_w += 1
+                    current.push(.Text(word, style, false))
+                    cur_w += ww
+            .LinkMarker(_) =>
+                mw := display_width(marker)
+                sep := if cur_w == 0: 0 else: 1
+                if cur_w + sep + mw > width && cur_w > 0:
+                    lines.push(current)
+                    current.clear()
+                    cur_w = 0
+                if cur_w > 0:
+                    current.push(space_frag())
+                    cur_w += 1
+                current.push(frag)
+                cur_w += mw
+                glue = true
+            .HardBreak =>
+                lines.push(current)
+                current.clear()
+                cur_w = 0
+                glue = false
+            other =>
+                adj := match other:
+                    .Code(_, a) => a
+                    .InlineMath(_, a) => a
+                    .Mark(_, a) => a
+                    _ => false
+                text := rendered_text(&other, marker)
+                fw := display_width(text) + 2
+                if fw > width:
+                    if !current.is_empty() || cur_w > 0:
+                        lines.push(current)
+                        current.clear()
+                        cur_w = 0
+                    glue = false
+                    inner := if width > 3: width - 2 else: 1
+                    let chunk = ""
+                    let chunk_w = 0
+                    for (cluster, cw) in clusters(text):
+                        if chunk_w + cw > inner && !chunk.is_empty():
+                            lines.push([rebuild(&other, chunk)])
+                            chunk = ""
+                            chunk_w = 0
+                        chunk = chunk + cluster
+                        chunk_w += cw
+                    if !chunk.is_empty():
+                        current.push(rebuild(&other, chunk))
+                        cur_w = chunk_w + 2
+                    continue
+                sep := if cur_w == 0 || adj: 0 else: 1
+                if cur_w + sep + fw > width && cur_w > 0:
+                    lines.push(current)
+                    current.clear()
+                    cur_w = 0
+                if cur_w > 0 && !adj:
+                    current.push(space_frag())
+                    cur_w += 1
+                current.push(other)
+                cur_w += fw
+    if !current.is_empty():
+        lines.push(current)
+    if lines.is_empty():
+        lines.push([])
+    lines
+
+fn align_cell(frags: &List[Frag], width: usize, align: Alignment, base: Style, is_header: bool, theme: &MarkdownTheme, marker: string) -> List[Span]:
+    let mut spans: List[Span] = []
+    let content_w = 0
+    for frag in frags:
+        match frag:
+            .Text(t, inline, _) =>
+                expanded := expand_tabs(t, 0)
+                content_w += display_width(expanded)
+                let style = base
+                if inline.bold > 0:
+                    style = style.add_mod(BOLD())
+                    if !is_header:
+                        style = style.with_fg(theme.strong_text)
+                if inline.italic > 0:
+                    style = style.add_mod(ITALIC())
+                if inline.strike > 0:
+                    style = style.add_mod(CROSSED_OUT())
+                if inline.underline > 0:
+                    style = style.add_mod(UNDERLINED())
+                if inline.link:
+                    style = style.with_fg(theme.link_text).add_mod(UNDERLINED())
+                spans.push(Span::styled(expanded, style))
+            .LinkMarker(inline) =>
+                content_w += display_width(marker)
+                spans.push(Span::styled(marker, Style::fg(theme.link_icon).add_mod(inline.modifiers())))
+            .HardBreak => pass
+            other =>
+                styled := " ${rendered_text(&other, marker)} "
+                content_w += display_width(styled)
+                let (fg, bg) = match other:
+                    .Code(_, _) => (theme.inline_code_fg, theme.inline_code_bg)
+                    .Mark(_, _) => (theme.mark_fg, theme.mark_bg)
+                    _ => (theme.latex_inline_fg, theme.latex_inline_bg)
+                spans.push(Span::styled(styled, Style::fg(fg).with_bg(bg)))
+    if content_w < width:
+        pad := width - content_w
+        match align:
+            .Right => spans.insert(0, Span::styled(" ".repeat(pad), base))
+            .Center =>
+                l := pad / 2
+                spans.insert(0, Span::styled(" ".repeat(l), base))
+                spans.push(Span::styled(" ".repeat(pad - l), base))
+            _ => spans.push(Span::styled(" ".repeat(pad), base))
+    spans
+
+## A table being collected from parser events.
+pub struct TableBuf:
+    pub aligns: List[Alignment] = []
+    rows: List[List[List[Frag]]] = []
+    header_count: usize = 0
+    current_row: List[List[Frag]] = []
+    current_cell: List[Frag] = []
+    pub in_header: bool = false
+    pub style: CellStyle = CellStyle {}
+    pub html_buf: (HtmlKind, string)? = .None
+    key_column: usize? = .None
+    fill_width: bool = false
+
+impl TableBuf:
+    pub fn new(aligns: List[Alignment]) -> TableBuf: TableBuf { aligns: aligns }
+
+    ## A key/value table for frontmatter: one header row, or two columns when vertical.
+    pub fn from_pairs(pairs: List[(string, string)], vertical: bool) -> TableBuf:
+        style := CellStyle {}
+        if vertical:
+            rows := [for (k, v) in pairs => [[Frag.Text(k, style, false)], [Frag.Text(v, style, false)]]]
+            return TableBuf { aligns: [.None, .None], rows: rows, key_column: .Some(0), fill_width: true }
+        header := [for (k, _) in pairs => [Frag.Text(k, style, false)]]
+        data_row := [for (_, v) in pairs => [Frag.Text(v, style, false)]]
+        TableBuf { aligns: [for _ in pairs => Alignment.None], rows: [header, data_row], header_count: 1, fill_width: true }
+
+    fn prev_ends_without_ws(&self) -> bool:
+        match self.current_cell.last():
+            .Some(.Text(s, _, _)) => !s.is_empty() && !s.chars().rev().next().map(fn(c): c.is_whitespace()).unwrap_or(false)
+            .Some(_) => true
+            .None => false
+
+    pub fn push_text(&mut self, t: string) -> void:
+        match self.html_buf:
+            .Some((kind, buf)) =>
+                self.html_buf = .Some((kind, buf + t))
+                return
+            .None => pass
+        starts_no_ws := !t.is_empty() && !t.chars().next().map(fn(c): c.is_whitespace()).unwrap_or(false)
+        adjacent := starts_no_ws && self.prev_ends_without_ws()
+        let first = true
+        for seg in split_marker_segments(t):
+            adj := first && adjacent
+            first = false
+            match seg:
+                .Text(s) => self.current_cell.push(.Text(s, self.style, adj))
+                .Mark(s) => self.current_cell.push(.Mark(s, adj))
+
+    pub fn push_link_marker(&mut self) -> void:
+        self.current_cell.push(.LinkMarker(self.style))
+
+    ## Apply a newly opened style to the last link marker in the cell.
+    pub fn bump_link_marker(&mut self, which: u8) -> void:
+        let i = self.current_cell.len()
+        while i > 0:
+            i -= 1
+            match self.current_cell[i]:
+                .LinkMarker(s) =>
+                    let mut st = s
+                    if which == 0:
+                        st.bold = inc(st.bold)
+                    else if which == 1:
+                        st.italic = inc(st.italic)
+                    else if which == 2:
+                        st.strike = inc(st.strike)
+                    else:
+                        st.underline = inc(st.underline)
+                    self.current_cell[i] = .LinkMarker(st)
+                    return
+                _ => pass
+
+    pub fn push_code(&mut self, t: string) -> void:
+        match self.html_buf:
+            .Some((kind, buf)) =>
+                self.html_buf = .Some((kind, buf + t))
+                return
+            .None => pass
+        adjacent := self.prev_ends_without_ws()
+        self.current_cell.push(.Code(t, adjacent))
+
+    pub fn push_inline_math(&mut self, t: string) -> void:
+        match self.html_buf:
+            .Some((kind, buf)) =>
+                self.html_buf = .Some((kind, buf + t))
+                return
+            .None => pass
+        adjacent := self.prev_ends_without_ws()
+        self.current_cell.push(.InlineMath(t, adjacent))
+
+    pub fn flush_html_buf(&mut self) -> void:
+        match self.html_buf:
+            .Some((kind, text)) =>
+                self.html_buf = .None
+                adjacent := self.prev_ends_without_ws()
+                match kind:
+                    .Mark => self.current_cell.push(.Mark(text, adjacent))
+                    .Code => self.current_cell.push(.Code(text, adjacent))
+            .None => pass
+
+    pub fn push_hard_break(&mut self) -> void:
+        self.current_cell.push(.HardBreak)
+
+    pub fn end_cell(&mut self) -> void:
+        self.flush_html_buf()
+        let mut frags = self.current_cell
+        self.current_cell.clear()
+        if frags.len() > 0:
+            match frags[0]:
+                .Text(t, s, a) => frags[0] = .Text(t.trim_start(), s, a)
+                _ => pass
+            last := frags.len() - 1
+            match frags[last]:
+                .Text(t, s, a) => frags[last] = .Text(t.trim_end(), s, a)
+                _ => pass
+        self.current_row.push(frags)
+        self.style = CellStyle {}
+
+    pub fn end_row(&mut self) -> void:
+        if !self.current_row.is_empty():
+            self.rows.push(self.current_row)
+        self.current_row.clear()
+
+    pub fn end_header(&mut self) -> void:
+        self.end_row()
+        self.header_count = self.rows.len()
+        self.in_header = false
+
+    pub fn bold(&mut self, open: bool) -> void:
+        if open:
+            self.style.bold = inc(self.style.bold)
+            if self.style.link:
+                self.bump_link_marker(0)
+        else:
+            self.style.bold = dec(self.style.bold)
+
+    pub fn italic(&mut self, open: bool) -> void:
+        if open:
+            self.style.italic = inc(self.style.italic)
+            if self.style.link:
+                self.bump_link_marker(1)
+        else:
+            self.style.italic = dec(self.style.italic)
+
+    pub fn strike(&mut self, open: bool) -> void:
+        if open:
+            self.style.strike = inc(self.style.strike)
+            if self.style.link:
+                self.bump_link_marker(2)
+        else:
+            self.style.strike = dec(self.style.strike)
+
+    pub fn underline(&mut self, open: bool) -> void:
+        if open:
+            self.style.underline = inc(self.style.underline)
+            if self.style.link:
+                self.bump_link_marker(3)
+        else:
+            self.style.underline = dec(self.style.underline)
+
+    fn hline(&self, left: string, fill: string, cross: string, right: string, widths: &List[usize], style: Style) -> Line:
+        let mut spans = [Span::raw(""), Span::styled(left, style)]
+        for (i, w) in widths.iter().enumerate():
+            spans.push(Span::styled(fill.repeat(w + 2), style))
+            if i + 1 < widths.len():
+                spans.push(Span::styled(cross, style))
+        spans.push(Span::styled(right, style))
+        Line::of(spans)
+
+    pub fn render(&self, render_width: usize, theme: &MarkdownTheme, marker: string) -> List[Line]:
+        if self.rows.is_empty():
+            return []
+        let cols = 0
+        for row in self.rows:
+            if row.len() > cols:
+                cols = row.len()
+        if cols == 0:
+            return []
+        let mut widths: List[usize] = [for _ in 0..cols => 1]
+        let mut mins: List[usize] = [for _ in 0..cols => 4]
+        for row in self.rows:
+            for (ci, cell) in row.iter().enumerate():
+                if ci < cols:
+                    fw := frags_width(&cell, marker)
+                    if fw > widths[ci]:
+                        widths[ci] = fw
+                    mw := min_cell_width(&cell, marker)
+                    if mw > mins[ci]:
+                        mins[ci] = mw
+        cap_widths(&mut widths, render_width)
+        fit_widths(&mut widths, &mins, render_width)
+        if self.fill_width:
+            border_w := 3 * cols + 1
+            avail := if render_width > border_w: render_width - border_w else: 0
+            current := sum(&widths)
+            if current < avail:
+                extra := avail - current
+                base := extra / cols
+                rem := extra % cols
+                for i in 0..cols:
+                    widths[i] += base + (if i < rem: 1 else: 0)
+        border := Style::fg(theme.table_border)
+        sep := Style::fg(theme.table_separator)
+        header := Style::fg(theme.table_header).add_mod(BOLD())
+        cell := Style::fg(theme.table_cell)
+        let mut out: List[Line] = [self.hline("┌", "─", "┬", "┐", &widths, border)]
+        for (ri, row) in self.rows.iter().enumerate():
+            is_hdr := ri < self.header_count
+            let mut wrapped: List[List[List[Frag]]] = []
+            for ci in 0..cols:
+                let empty: List[Frag] = []
+                frags := row.get(ci).unwrap_or(empty)
+                wrapped.push(wrap_cell(&frags, widths[ci], marker))
+            let height = 1
+            for w in wrapped:
+                if w.len() > height:
+                    height = w.len()
+            for li in 0..height:
+                let mut spans = [Span::raw(""), Span::styled("│", border)]
+                for ci in 0..cols:
+                    let empty: List[Frag] = []
+                    frags := wrapped[ci].get(li).unwrap_or(empty)
+                    align := self.aligns.get(ci).unwrap_or(.None)
+                    is_key := self.key_column == .Some(ci)
+                    base := if is_hdr || is_key: header else: cell
+                    spans.push(Span::raw(" "))
+                    spans.extend(align_cell(&frags, widths[ci], align, base, is_hdr || is_key, theme, marker))
+                    spans.push(Span::raw(" "))
+                    spans.push(Span::styled("│", border))
+                out.push(Line::of(spans))
+            if is_hdr && ri == self.header_count - 1:
+                out.push(self.hline("╞", "═", "╪", "╡", &widths, sep))
+            else if !is_hdr && ri + 1 < self.rows.len():
+                out.push(self.hline("├", "─", "┼", "┤", &widths, border))
+        out.push(self.hline("└", "─", "┴", "┘", &widths, border))
+        out.push(Line::empty())
+        out

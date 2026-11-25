@@ -1,0 +1,824 @@
+## Markdown to styled terminal lines (Leaf 1.28.3's `markdown/mod.rs`,
+## `blocks.rs`, `lists.rs` and `footnotes.rs`).
+
+use pkg.cmark.{BlockQuoteKind, Event, Spanned, Tag, TagEnd, parse}
+use pkg.highlight.highlight
+use pkg.latex
+use pkg.mermaid
+use pkg.style.{BOLD, Color, ITALIC, Line, Span, Style, UNDERLINED}
+use pkg.theme.MarkdownTheme
+use pkg.width.{display_width, expand_tabs}
+use std.text.StringBuilder
+use self.inline.{HtmlKind, HtmlTag, InlineState, dec, inc, inline_code_span, inline_text_style, mark_span, normalize_html_tag, push_marker_spans}
+use self.prep.{TocEntry, extract_frontmatter, is_vertical, normalize_code_fences, normalize_toc, split_inclusive}
+use self.tables.TableBuf
+use self.wrap.{push_wrapped_code_lines, push_wrapped_prefixed_lines, spans_width}
+
+pub use self.prep.{toc_levels}
+
+## Rendering options.
+pub struct Options:
+    pub width: usize = 80
+    pub theme: MarkdownTheme
+    pub syntax_theme: string = "base16-ocean.dark"
+    pub code_line_numbers: bool = true
+    ## The source is a whole code file wrapped in a fence: frames take the full width.
+    pub file_mode: bool = false
+    pub link_marker: string = "#"
+
+## Rendered lines and the heading outline.
+pub struct Rendered:
+    pub lines: List[Line]
+    pub toc: List[TocEntry]
+
+@derive(Eq, Debug)
+enum LastBlock:
+    Other
+    Paragraph
+    Blockquote
+
+@derive(Eq, Debug)
+enum ListKind:
+    Unordered
+    Ordered(next: u64)
+
+@derive(Eq, Debug)
+struct ItemState:
+    marker_emitted: bool = false
+    continuation_indent: usize = 0
+    checkbox: bool? = .None
+    opened_at_bq_depth: usize = 0
+
+# The state a footnote definition swaps out and back in.
+struct Doc:
+    spans: List[Span] = []
+    lines: List[Line] = []
+    list_stack: List[ListKind] = []
+    item_stack: List[ItemState] = []
+    bq_depth: usize = 0
+    in_code: bool = false
+    code_lang: string = ""
+    code_buf: string = ""
+    inline: InlineState = InlineState {}
+    bq_color: Color? = .None
+    in_heading: u8? = .None
+    table: TableBuf? = .None
+    last_block: LastBlock = .Other
+    toc: List[TocEntry] = []
+
+struct Footnotes:
+    refs_order: List[string] = []
+    refs_index: Map[string, usize] = {}
+    defs_order: List[string] = []
+    definitions: Map[string, List[Line]] = {}
+    active_label: string? = .None
+    saved: List[Doc] = []
+
+struct Renderer:
+    opts: Options
+    doc: Doc = Doc {}
+    html_buf: (HtmlKind, string)? = .None
+    notes: Footnotes = Footnotes {}
+
+fn superscript(n: usize) -> string:
+    out := StringBuilder::new()
+    for c in "$n".chars():
+        out.push_char(latex.to_superscript(c))
+    out.build()
+
+fn plain(line: &Line) -> string: line.plain()
+
+fn is_bq_blank(text: string) -> bool:
+    if text.is_empty():
+        return false
+    for c in text.chars():
+        if c != '▏' && !c.is_whitespace():
+            return false
+    true
+
+fn is_empty_line(line: &Line) -> bool:
+    line.spans.is_empty() || (line.spans.len() == 1 && line.spans[0].content.is_empty())
+
+fn rule_width(render_width: usize) -> usize:
+    if render_width > 8: render_width else: 8
+
+fn alert_icon_label(kind: BlockQuoteKind) -> (string, string):
+    match kind:
+        .Note => ("[i]", "Note")
+        .Tip => ("[*]", "Tip")
+        .Important => ("[!]", "Important")
+        .Warning => ("[!]", "Warning")
+        .Caution => ("[x]", "Caution")
+
+fn alert_color(kind: BlockQuoteKind, theme: &MarkdownTheme) -> Color:
+    match kind:
+        .Note => theme.alert_note
+        .Tip => theme.alert_tip
+        .Important => theme.alert_important
+        .Warning => theme.alert_warning
+        .Caution => theme.alert_caution
+
+fn digits(n: usize) -> usize: "$n".len()
+
+fn right(text: string, width: usize) -> string:
+    w := display_width(text)
+    if w >= width: text else: " ".repeat(width - w) + text
+
+impl Renderer:
+    fn theme(&self) -> MarkdownTheme: self.opts.theme
+
+    # ---- prefixes ----
+
+    fn block_prefix(&self, depth: usize, color: Color?) -> List[Span]:
+        if depth == 0:
+            return []
+        theme := self.theme()
+        outer := color.unwrap_or(theme.blockquote_marker)
+        let mut spans = [Span::styled("▏ ", Style::fg(outer))]
+        for _ in 1..depth:
+            spans.push(Span::styled("▏ ", Style::fg(theme.blockquote_marker)))
+        spans
+
+    fn list_item_prefix(&mut self, color: Color?) -> List[Span]:
+        depth := self.doc.bq_depth
+        if self.doc.item_stack.is_empty():
+            return self.block_prefix(depth, color)
+        in_bq := depth > 0
+        idx := self.doc.item_stack.len() - 1
+        item := self.doc.item_stack[idx]
+        bq_is_outer := in_bq && depth == item.opened_at_bq_depth
+        let mut prefix: List[Span] = []
+        if bq_is_outer:
+            prefix.extend(self.block_prefix(depth, color))
+        if item.marker_emitted:
+            prefix.push(Span::raw(" ".repeat(item.continuation_indent)))
+        else:
+            theme := self.theme()
+            d := self.doc.list_stack.len()
+            dm1 := if d > 0: d - 1 else: 0
+            prefix.push(Span::raw("  ".repeat(dm1)))
+            kind := self.doc.list_stack.last().unwrap_or(.Unordered)
+            let (marker, style) = match item.checkbox:
+                .Some(true) => ("☑ ", Style::fg(theme.task_checked))
+                .Some(false) => ("☐ ", Style::fg(theme.task_unchecked))
+                .None => match kind:
+                    .Unordered =>
+                        if d == 1:
+                            ("• ", Style::fg(theme.list_level_1))
+                        else if d == 2:
+                            ("◦ ", Style::fg(theme.list_level_2))
+                        else:
+                            ("▸ ", Style::fg(theme.list_level_3))
+                    .Ordered(n) => ("$n. ", Style::fg(theme.ordered_list))
+            self.doc.item_stack[idx].continuation_indent = 2 * dm1 + display_width(marker)
+            self.doc.item_stack[idx].marker_emitted = true
+            prefix.push(Span::styled(marker, style))
+        if in_bq && !bq_is_outer:
+            prefix.extend(self.block_prefix(depth, color))
+        prefix
+
+    # ---- flushing text ----
+
+    fn take_spans(&mut self) -> List[Span]:
+        spans := self.doc.spans
+        self.doc.spans.clear()
+        spans
+
+    fn flush_wrapped_spans(&mut self) -> void:
+        width := self.opts.width
+        color := self.doc.bq_color
+        if self.doc.bq_depth > 0 && self.doc.item_stack.is_empty():
+            prefix := self.block_prefix(self.doc.bq_depth, color)
+            body := self.take_spans()
+            push_wrapped_prefixed_lines(&mut self.doc.lines, body, prefix, prefix, width)
+        else if !self.doc.item_stack.is_empty():
+            first := self.list_item_prefix(color)
+            cont := self.list_item_prefix(color)
+            body := self.take_spans()
+            push_wrapped_prefixed_lines(&mut self.doc.lines, body, first, cont, width)
+        else if !self.doc.spans.is_empty():
+            body := self.take_spans()
+            push_wrapped_prefixed_lines(&mut self.doc.lines, body, [], [], width)
+
+    fn flush_pending(&mut self) -> void:
+        if !self.doc.spans.is_empty():
+            self.flush_wrapped_spans()
+
+    fn flush_list_item_spans(&mut self) -> void:
+        if self.doc.spans.is_empty():
+            return
+        color := self.doc.bq_color
+        first := self.list_item_prefix(color)
+        cont := self.list_item_prefix(color)
+        body := self.take_spans()
+        push_wrapped_prefixed_lines(&mut self.doc.lines, body, first, cont, self.opts.width)
+
+    fn trim_paragraph_gap(&mut self) -> void:
+        if self.doc.last_block == .Paragraph || self.doc.last_block == .Blockquote:
+            match self.doc.lines.last():
+                .Some(line) =>
+                    text := plain(&line)
+                    if text.is_empty() || is_bq_blank(text):
+                        _ := self.doc.lines.pop()
+                .None => pass
+
+    fn pop_trailing_bq_gap(&mut self) -> void:
+        match self.doc.lines.last():
+            .Some(line) =>
+                if is_bq_blank(plain(&line)):
+                    _ := self.doc.lines.pop()
+            .None => pass
+
+    fn close_inline_block(&mut self) -> void:
+        self.flush_html_buf()
+        self.doc.inline.reset_html_counters()
+
+    fn flush_html_buf(&mut self) -> void:
+        match self.html_buf:
+            .Some((kind, text)) =>
+                self.html_buf = .None
+                theme := self.theme()
+                match kind:
+                    .Mark => self.doc.spans.push(mark_span(text, &theme))
+                    .Code => self.doc.spans.push(inline_code_span(text, &theme))
+            .None => pass
+
+    fn push_text(&mut self, text: string, depth: usize) -> void:
+        if text.is_empty():
+            return
+        if self.doc.in_code:
+            self.doc.code_buf = self.doc.code_buf + text
+            return
+        match self.html_buf:
+            .Some((kind, buf)) =>
+                self.html_buf = .Some((kind, buf + text))
+                return
+            .None => pass
+        theme := self.theme()
+        fallback := inline_text_style(&theme, depth, &self.doc.inline)
+        push_marker_spans(&mut self.doc.spans, text, fallback, &theme)
+
+    fn bump_link_marker(&mut self, m: u16) -> void:
+        marker := self.opts.link_marker
+        let i = self.doc.spans.len()
+        while i > 0:
+            i -= 1
+            if self.doc.spans[i].content == marker:
+                self.doc.spans[i].style = self.doc.spans[i].style.add_mod(m)
+                return
+
+    # ---- headings, rules ----
+
+    fn end_heading(&mut self) -> void:
+        level := self.doc.in_heading.unwrap_or(1)
+        theme := self.theme()
+        color := match level:
+            1 => theme.heading_1
+            2 => theme.heading_2
+            3 => theme.heading_3
+            4 => theme.heading_4
+            _ => theme.heading_other
+        modifier := if level <= 5: BOLD() else: ITALIC()
+        heading_style := Style::fg(color).add_mod(modifier)
+        spans := self.take_spans()
+        title := Line::of(spans).plain()
+        self.doc.toc.push(TocEntry { level: level, title: title, line: self.doc.lines.len() })
+        let mut styled: List[Span] = []
+        for span in spans:
+            let style = heading_style
+            if span.style.bg.is_some():
+                style = Style { ...style, fg: span.style.fg, bg: span.style.bg, sub: modifier }
+            else if span.style.fg == .Some(theme.link_text) || span.style.fg == .Some(theme.link_icon):
+                style = Style { ...style, fg: span.style.fg }
+            styled.push(Span::styled(span.content, style))
+        self.doc.lines.push(Line::of(styled))
+        tw := display_width(title)
+        rw := rule_width(self.opts.width)
+        n := if tw < rw: tw else: rw
+        if level == 1:
+            self.doc.lines.push(Line::of([Span::styled("═".repeat(n), Style::fg(theme.heading_underline))]))
+        else if level == 2:
+            self.doc.lines.push(Line::of([Span::styled("─".repeat(n), Style::fg(theme.heading_underline))]))
+        self.doc.in_heading = .None
+
+    fn push_rule(&mut self) -> void:
+        theme := self.theme()
+        self.doc.lines.push(Line::of([Span::styled("─".repeat(rule_width(self.opts.width)), Style::fg(theme.rule))]))
+        self.doc.lines.push(Line::empty())
+
+    # ---- code-like blocks ----
+
+    fn embedded_prefix(&mut self) -> List[Span]:
+        if !self.doc.item_stack.is_empty():
+            return self.list_item_prefix(.None)
+        if self.doc.bq_depth > 0:
+            return self.block_prefix(self.doc.bq_depth, .None)
+        []
+
+    fn push_code_block(&mut self, code: string, lang: string) -> void:
+        theme := self.theme()
+        prefix := self.embedded_prefix()
+        prefix_width := spans_width(&prefix)
+        label := if lang.is_empty(): "text" else: lang
+        show := self.opts.code_line_numbers
+        available := if self.opts.width > prefix_width: self.opts.width - prefix_width else: 0
+        # highlight, expanding tabs region by region
+        let mut rows: List[List[Span]] = []
+        let max_text = 0
+        for regions in highlight(code, lang, self.opts.syntax_theme):
+            let mut spans: List[Span] = []
+            let text_width = 0
+            for region in regions:
+                t := expand_tabs(region.content, text_width)
+                if t.is_empty():
+                    continue
+                text_width += display_width(t)
+                spans.push(Span::styled(t, region.style))
+            if text_width > max_text:
+                max_text = text_width
+            rows.push(spans)
+        total := rows.len()
+        digit_width := if show: digits(if total > 1: total else: 1) else: 0
+        gutter_width := if show: digit_width + 2 else: 1
+        label_w := display_width(label)
+        let max_inner = if available > 2: available - 2 else: 0
+        if max_inner < label_w + 3:
+            max_inner = label_w + 3
+        let inner = max_inner
+        if !self.opts.file_mode:
+            let min_inner = if label_w + 3 > 44: label_w + 3 else: 44
+            if min_inner > max_inner:
+                min_inner = max_inner
+            inner = max_text + 2 + gutter_width
+            if inner < min_inner:
+                inner = min_inner
+            if inner > max_inner:
+                inner = max_inner
+        self.push_frame(prefix, label, rows, inner, show, digit_width, .None)
+
+    ## A framed block: header with a label, gutter, wrapped rows and footer.
+    fn push_frame(&mut self, prefix: List[Span], label: string, rows: List[List[Span]], inner: usize, show: bool, digit_width: usize, center_pad: string?) -> void:
+        theme := self.theme()
+        frame := Style::fg(theme.code_frame)
+        gutter_style := Style::fg(theme.code_gutter)
+        gutter_width := if show: digit_width + 2 else: 1
+        content_width := if inner > gutter_width + 1: inner - gutter_width - 1 else: 0
+        header_width := display_width(label) + 3
+        top := "─".repeat(if inner > header_width: inner - header_width else: 0)
+        self.doc.lines.push(Line::of([prefix..., Span::styled("┌─ ", frame), Span::styled("$label ", Style::fg(theme.code_label)), Span::styled("$top┐", frame)]))
+        for (i, row) in rows.iter().enumerate():
+            let (first_gutter, cont_gutter) = if show:
+                ("│${right("${i + 1}", digit_width)}│", "│${" ".repeat(digit_width)}│")
+            else:
+                ("│", "┊")
+            let mut content = row
+            match center_pad:
+                .Some(pad) =>
+                    if !pad.is_empty():
+                        content.insert(0, Span::raw(pad))
+                .None => pass
+            first := [prefix..., Span::styled(first_gutter, gutter_style)]
+            cont := [prefix..., Span::styled(cont_gutter, gutter_style)]
+            push_wrapped_code_lines(&mut self.doc.lines, content, first, cont, gutter_style, content_width)
+        footer := if show:
+            rest := if inner > gutter_width - 1: inner - (gutter_width - 1) else: 0
+            "└${"─".repeat(gutter_width - 2)}┴${"─".repeat(rest)}┘"
+        else:
+            "└${"─".repeat(inner)}┘"
+        self.doc.lines.push(Line::of([prefix..., Span::styled(footer, frame)]))
+
+    ## LaTeX and Mermaid blocks: framed, sized to their content.
+    fn push_special_block(&mut self, prefix: List[Span], label: string, content: List[string], show: bool, center: bool, styles: List[List[Span]]) -> void:
+        prefix_width := spans_width(&prefix)
+        available := if self.opts.width > prefix_width: self.opts.width - prefix_width else: 0
+        total := if content.len() > 1: content.len() else: 1
+        digit_width := if show: digits(total) else: 0
+        gutter_width := if show: digit_width + 2 else: 1
+        let max_text = 0
+        for line in content:
+            w := display_width(line)
+            if w > max_text:
+                max_text = w
+        label_w := display_width(label)
+        let max_inner = if available > 2: available - 2 else: 0
+        if max_inner < label_w + 3:
+            max_inner = label_w + 3
+        let min_inner = if label_w + 3 > 44: label_w + 3 else: 44
+        if min_inner > max_inner:
+            min_inner = max_inner
+        let inner = max_text + 2 + gutter_width
+        if inner < min_inner:
+            inner = min_inner
+        if inner > max_inner:
+            inner = max_inner
+        content_width := if inner > gutter_width + 1: inner - gutter_width - 1 else: 0
+        pad := if center: " ".repeat((if content_width > max_text: content_width - max_text else: 0) / 2) else: ""
+        self.push_frame(prefix, label, styles, inner, show, digit_width, .Some(pad))
+
+    fn push_latex_block(&mut self, content: string) -> void:
+        theme := self.theme()
+        rendered := latex.to_unicode(content)
+        all := rendered.lines()
+        let start = 0
+        while start < all.len() && all[start].trim().is_empty():
+            start += 1
+        if start == all.len():
+            start = 0
+        let end = all.len()
+        while end > start && all[end - 1].trim().is_empty():
+            end -= 1
+        lines := all.slice(start, end)
+        styles := [for line in lines => [Span::styled(line, Style::fg(theme.latex_block_fg))]]
+        prefix := self.embedded_prefix()
+        self.push_special_block(prefix, "latex", lines, self.opts.code_line_numbers, false, styles)
+
+    fn push_mermaid_block(&mut self, content: string) -> void:
+        theme := self.theme()
+        prefix := self.embedded_prefix()
+        pw := spans_width(&prefix)
+        max_w := if self.opts.width > pw + 4: self.opts.width - pw - 4 else: 0
+        match mermaid.render(content, max_w):
+            .Some(rendered) =>
+                lines := rendered.lines()
+                styles := [for line in lines => [Span::styled(line, Style::fg(theme.mermaid_block_fg))]]
+                self.push_special_block(prefix, "mermaid", lines, false, true, styles)
+            .None =>
+                lines := content.lines()
+                styles := [for line in lines => mermaid.colorize_line(line, &theme)]
+                self.push_special_block(prefix, "mermaid", lines, self.opts.code_line_numbers, false, styles)
+
+    # ---- footnotes ----
+
+    fn register_reference(&mut self, label: string) -> usize:
+        match self.notes.refs_index.get(label):
+            .Some(n) => return n
+            .None => pass
+        n := self.notes.refs_index.len() + 1
+        self.notes.refs_index[label] = n
+        self.notes.refs_order.push(label)
+        n
+
+    fn start_definition(&mut self, label: string) -> void:
+        if !self.notes.definitions.contains_key(label) && !self.notes.defs_order.contains(&label):
+            self.notes.defs_order.push(label)
+        self.notes.saved.push(self.doc)
+        self.doc = Doc {}
+        self.notes.active_label = .Some(label)
+
+    fn finish_definition(&mut self) -> void:
+        captured := self.doc.lines
+        let .Some(saved) = self.notes.saved.pop() else: return
+        self.doc = saved
+        match self.notes.active_label:
+            .Some(label) => self.notes.definitions[label] = captured
+            .None => pass
+        self.notes.active_label = .None
+
+    fn flush_footnotes(&mut self) -> void:
+        if self.notes.definitions.is_empty():
+            return
+        theme := self.theme()
+        width := self.opts.width
+        let mut ordered: List[(string, usize)] = []
+        for label in self.notes.refs_order:
+            match self.notes.refs_index.get(label):
+                .Some(n) => ordered.push((label, n))
+                .None => pass
+        let next = self.notes.refs_index.len() + 1
+        for label in self.notes.defs_order:
+            if self.notes.refs_index.contains_key(label):
+                continue
+            ordered.push((label, next))
+            next += 1
+        self.push_rule()
+        self.doc.lines.push(Line::of([Span::styled("Notes", Style::fg(theme.footnote_ref).add_mod(BOLD()))]))
+        self.doc.lines.push(Line::of([Span::styled("─".repeat(5), Style::fg(theme.heading_underline))]))
+        for (label, number) in ordered:
+            let .Some(found) = self.notes.definitions.remove(label) else: continue
+            let mut def_lines = found
+            while def_lines.len() > 0 && is_empty_line(&def_lines[def_lines.len() - 1]):
+                _ := def_lines.pop()
+            prefix_text := "${superscript(number)} "
+            indent := " ".repeat(display_width(prefix_text))
+            let first = true
+            for def_line in def_lines:
+                body := [for s in def_line.spans => if s.style.fg == .Some(theme.text): Span { ...s, style: Style { ...s.style, fg: .Some(theme.footnote_text) } } else: s]
+                if first:
+                    first = false
+                    push_wrapped_prefixed_lines(&mut self.doc.lines, body, [Span::styled(prefix_text, Style::fg(theme.footnote_ref))], [Span::raw(indent)], width)
+                else if body.is_empty():
+                    self.doc.lines.push(Line::empty())
+                else:
+                    push_wrapped_prefixed_lines(&mut self.doc.lines, body, [Span::raw(indent)], [Span::raw(indent)], width)
+        self.doc.lines.push(Line::empty())
+
+    # ---- tables ----
+
+    ## Feed an event to the open table; false when no table is open.
+    fn table_event(&mut self, ev: &Event) -> bool:
+        let .Some(found) = self.doc.table else: return false
+        let mut tb = found
+        let done = false
+        match *ev:
+            .Text(t) => tb.push_text(t)
+            .Code(t) => tb.push_code(t)
+            .InlineMath(t) => tb.push_inline_math(t)
+            .End(.TableCell) => tb.end_cell()
+            .End(.TableRow) => tb.end_row()
+            .Start(.TableHead) => tb.in_header = true
+            .End(.TableHead) => tb.end_header()
+            .Start(.Strong) => tb.bold(true)
+            .End(.Strong) => tb.bold(false)
+            .Start(.Emphasis) => tb.italic(true)
+            .End(.Emphasis) => tb.italic(false)
+            .Start(.Strikethrough) => tb.strike(true)
+            .End(.Strikethrough) => tb.strike(false)
+            .Start(.Link(_, _, _, _)) =>
+                tb.style.link = true
+                tb.push_link_marker()
+            .End(.Link) => tb.style.link = false
+            .InlineHtml(raw) =>
+                match normalize_html_tag(raw):
+                    .Some((tag, open)) =>
+                        match tag:
+                            .Bold => tb.bold(open)
+                            .Italic => tb.italic(open)
+                            .Strike => tb.strike(open)
+                            .Underline => tb.underline(open)
+                            .Mark => table_html_buf(&mut tb, .Mark, open)
+                            .Code => table_html_buf(&mut tb, .Code, open)
+                            .Br =>
+                                tb.flush_html_buf()
+                                tb.push_hard_break()
+                    .None => tb.push_text(raw)
+            .End(.Table) => done = true
+            _ => pass
+        if done:
+            theme := self.theme()
+            self.doc.lines.extend(tb.render(self.opts.width, &theme, self.opts.link_marker))
+            self.doc.table = .None
+        else:
+            self.doc.table = .Some(tb)
+        true
+
+    # ---- inline style events ----
+
+    fn inline_style_event(&mut self, ev: &Event) -> bool:
+        match *ev:
+            .Start(.Strong) =>
+                self.doc.inline.strong = inc(self.doc.inline.strong)
+                if self.doc.inline.link:
+                    self.bump_link_marker(BOLD())
+            .End(.Strong) => self.doc.inline.strong = dec(self.doc.inline.strong)
+            .Start(.Emphasis) =>
+                self.doc.inline.em = inc(self.doc.inline.em)
+                if self.doc.inline.link:
+                    self.bump_link_marker(ITALIC())
+            .End(.Emphasis) => self.doc.inline.em = dec(self.doc.inline.em)
+            .Start(.Strikethrough) =>
+                self.doc.inline.strike = inc(self.doc.inline.strike)
+                if self.doc.inline.link:
+                    self.bump_link_marker(256)
+            .End(.Strikethrough) => self.doc.inline.strike = dec(self.doc.inline.strike)
+            .Start(.Link(_, _, _, _)) =>
+                self.doc.inline.link = true
+                theme := self.theme()
+                let style = Style::fg(theme.link_icon).add_mod(self.doc.inline.modifiers())
+                if self.doc.bq_depth > 0:
+                    style = style.add_mod(ITALIC())
+                self.doc.spans.push(Span::styled(self.opts.link_marker, style))
+            .End(.Link) => self.doc.inline.link = false
+            _ => return false
+        true
+
+    fn html_event(&mut self, raw: string) -> void:
+        let .Some((tag, open)) = normalize_html_tag(raw) else:
+            self.push_text(raw, self.doc.bq_depth)
+            return
+        match tag:
+            .Bold =>
+                if open:
+                    self.doc.inline.strong = inc(self.doc.inline.strong)
+                    if self.doc.inline.link:
+                        self.bump_link_marker(BOLD())
+                else:
+                    self.doc.inline.strong = dec(self.doc.inline.strong)
+            .Italic =>
+                if open:
+                    self.doc.inline.em = inc(self.doc.inline.em)
+                    if self.doc.inline.link:
+                        self.bump_link_marker(ITALIC())
+                else:
+                    self.doc.inline.em = dec(self.doc.inline.em)
+            .Strike =>
+                if open:
+                    self.doc.inline.strike = inc(self.doc.inline.strike)
+                    if self.doc.inline.link:
+                        self.bump_link_marker(256)
+                else:
+                    self.doc.inline.strike = dec(self.doc.inline.strike)
+            .Underline =>
+                if open:
+                    self.doc.inline.underline = inc(self.doc.inline.underline)
+                    if self.doc.inline.link:
+                        self.bump_link_marker(UNDERLINED())
+                else:
+                    self.doc.inline.underline = dec(self.doc.inline.underline)
+            .Mark => self.html_buffer(.Mark, open)
+            .Code => self.html_buffer(.Code, open)
+            .Br =>
+                self.flush_html_buf()
+                self.flush_wrapped_spans()
+
+    fn html_buffer(&mut self, kind: HtmlKind, open: bool) -> void:
+        if open:
+            if self.html_buf.is_none():
+                self.html_buf = .Some((kind, ""))
+        else:
+            match self.html_buf:
+                .Some((k, _)) =>
+                    if k == kind:
+                        self.flush_html_buf()
+                .None => pass
+
+    # ---- the event loop ----
+
+    fn run(&mut self, src: string) -> void:
+        let prev_end = 0
+        for item in parse(src):
+            ev := item.event
+            if self.doc.table.is_some() && self.table_event(&ev):
+                prev_end = item.end
+                continue
+            if self.inline_style_event(&ev):
+                prev_end = item.end
+                continue
+            self.handle(ev, src, prev_end, item.start)
+            prev_end = item.end
+        if !self.doc.spans.is_empty():
+            self.doc.lines.push(Line::of(self.take_spans()))
+        self.flush_footnotes()
+
+    fn handle(&mut self, ev: Event, src: string, prev_end: usize, start: usize) -> void:
+        theme := self.theme()
+        match ev:
+            .Start(.Table(aligns)) => self.doc.table = .Some(TableBuf::new(aligns))
+            .Start(.Heading(level, _, _)) => self.doc.in_heading = .Some(level)
+            .End(.Heading(_)) =>
+                self.close_inline_block()
+                self.end_heading()
+                self.doc.last_block = .Other
+            .End(.Paragraph) =>
+                self.close_inline_block()
+                self.flush_wrapped_spans()
+                gap := if self.doc.bq_depth > 0:
+                    if !self.doc.item_stack.is_empty(): self.list_item_prefix(self.doc.bq_color) else: self.block_prefix(self.doc.bq_depth, self.doc.bq_color)
+                else:
+                    [Span::raw("")]
+                self.doc.lines.push(Line::of(gap))
+                self.doc.last_block = .Paragraph
+            .Start(.CodeBlock(fenced, info)) =>
+                self.flush_pending()
+                self.trim_paragraph_gap()
+                self.doc.in_code = true
+                self.doc.code_buf = ""
+                self.doc.code_lang = if fenced: info else: ""
+                self.doc.last_block = .Other
+            .End(.CodeBlock) =>
+                self.doc.in_code = false
+                code := self.doc.code_buf
+                self.doc.code_buf = ""
+                lang := self.doc.code_lang
+                self.doc.code_lang = ""
+                if lang == "latex" || lang == "tex":
+                    self.push_latex_block(code)
+                else if lang == "mermaid":
+                    self.push_mermaid_block(code)
+                else:
+                    self.push_code_block(code, lang)
+                self.doc.lines.push(Line::empty())
+                self.doc.last_block = .Other
+            .Code(text) =>
+                match self.html_buf:
+                    .Some((kind, buf)) => self.html_buf = .Some((kind, buf + text))
+                    .None => self.doc.spans.push(inline_code_span(text, &theme))
+            .Start(.BlockQuote(kind)) =>
+                self.flush_pending()
+                between := if prev_end <= start: src.slice(prev_end, start) else: ""
+                let gap = false
+                for line in split_inclusive(between):
+                    if line.ends_with("\n"):
+                        content := line.slice(0, line.len() - 1).trim_start()
+                        if content.starts_with(">") && content.slice(1, content.len()).trim().is_empty():
+                            gap = true
+                if self.doc.last_block == .Paragraph && (!self.doc.item_stack.is_empty() || self.doc.bq_depth > 0) && !gap:
+                    self.trim_paragraph_gap()
+                self.doc.bq_depth += 1
+                match kind:
+                    .Some(k) =>
+                        color := alert_color(k, &theme)
+                        self.doc.bq_color = .Some(color)
+                        let (icon, label) = alert_icon_label(k)
+                        let mut header = self.list_item_prefix(.Some(color))
+                        header.push(Span::styled("$icon $label", Style::fg(color).add_mod(BOLD())))
+                        self.doc.lines.push(Line::of(header))
+                    .None => pass
+            .End(.BlockQuote(_)) =>
+                self.close_inline_block()
+                color := self.doc.bq_color
+                self.doc.bq_color = .None
+                if !self.doc.spans.is_empty():
+                    prefix := self.block_prefix(self.doc.bq_depth, color)
+                    self.doc.lines.push(Line::of([prefix..., self.take_spans()...]))
+                self.pop_trailing_bq_gap()
+                if self.doc.bq_depth > 0:
+                    self.doc.bq_depth -= 1
+                if self.doc.bq_depth == 0:
+                    self.doc.lines.push(Line::empty())
+                else:
+                    self.doc.lines.push(Line::of(self.block_prefix(self.doc.bq_depth, color)))
+                self.doc.last_block = .Blockquote
+            .Start(.List(first)) =>
+                if !self.doc.item_stack.is_empty() && !self.doc.spans.is_empty():
+                    self.flush_list_item_spans()
+                self.trim_paragraph_gap()
+                match first:
+                    .Some(n) => self.doc.list_stack.push(.Ordered(n))
+                    .None => self.doc.list_stack.push(.Unordered)
+                self.doc.last_block = .Other
+            .End(.List(_)) =>
+                _ := self.doc.list_stack.pop()
+                if self.doc.list_stack.is_empty():
+                    self.doc.lines.push(Line::empty())
+                self.doc.last_block = .Other
+            .Start(.Item) => self.doc.item_stack.push(ItemState { opened_at_bq_depth: self.doc.bq_depth })
+            .End(.Item) =>
+                self.close_inline_block()
+                self.flush_list_item_spans()
+                _ := self.doc.item_stack.pop()
+                n := self.doc.list_stack.len()
+                if n > 0:
+                    match self.doc.list_stack[n - 1]:
+                        .Ordered(next) => self.doc.list_stack[n - 1] = .Ordered(next + 1)
+                        .Unordered => pass
+                self.doc.last_block = .Other
+            .Rule =>
+                self.push_rule()
+                self.doc.last_block = .Other
+            .Text(text) => self.push_text(text, self.doc.bq_depth)
+            .SoftBreak =>
+                if !self.doc.in_code:
+                    self.flush_wrapped_spans()
+            .HardBreak =>
+                if !self.doc.in_code:
+                    self.flush_wrapped_spans()
+            .InlineHtml(raw) =>
+                if !self.doc.in_code:
+                    self.html_event(raw)
+            .InlineMath(text) =>
+                self.doc.spans.push(Span::styled(" ${latex.to_unicode(text)} ", Style::fg(theme.latex_inline_fg).with_bg(theme.latex_inline_bg)))
+            .DisplayMath(text) =>
+                if !self.doc.spans.is_empty():
+                    self.doc.lines.push(Line::of(self.take_spans()))
+                self.trim_paragraph_gap()
+                self.push_latex_block(text)
+                self.doc.lines.push(Line::empty())
+                self.doc.last_block = .Other
+            .TaskListMarker(checked) =>
+                n := self.doc.item_stack.len()
+                if n > 0:
+                    self.doc.item_stack[n - 1].checkbox = .Some(checked)
+            .FootnoteReference(label) =>
+                n := self.register_reference(label)
+                self.doc.spans.push(Span::styled(superscript(n), Style::fg(theme.footnote_ref)))
+            .Start(.FootnoteDefinition(label)) =>
+                self.flush_pending()
+                self.start_definition(label)
+            .End(.FootnoteDefinition) =>
+                if !self.doc.spans.is_empty():
+                    self.flush_wrapped_spans()
+                self.finish_definition()
+            _ => pass
+
+fn table_html_buf(tb: &mut TableBuf, kind: HtmlKind, open: bool) -> void:
+    if open:
+        if tb.html_buf.is_none():
+            tb.html_buf = .Some((kind, ""))
+    else:
+        match tb.html_buf:
+            .Some((k, _)) =>
+                if k == kind:
+                    tb.flush_html_buf()
+            .None => pass
+
+## Render Markdown source to styled lines, as `leaf --inline` does.
+pub fn render(src: string, opts: Options) -> Rendered:
+    let (body, pairs) = extract_frontmatter(src)
+    let mut r = Renderer { opts: opts }
+    match pairs:
+        .Some(kv) =>
+            theme := opts.theme
+            r.doc.lines.extend(TableBuf::from_pairs(kv, is_vertical(&kv)).render(opts.width, &theme, opts.link_marker))
+        .None => pass
+    r.run(normalize_code_fences(body))
+    Rendered { lines: r.doc.lines, toc: normalize_toc(r.doc.toc) }

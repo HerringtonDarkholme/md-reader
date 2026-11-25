@@ -1,0 +1,179 @@
+## Inline styling helpers (Leaf's `markdown/spans.rs` and `markers.rs`).
+
+use pkg.style.{BOLD, CROSSED_OUT, ITALIC, Span, Style, UNDERLINED}
+use pkg.theme.MarkdownTheme
+
+@derive(Eq, Debug)
+pub struct InlineState:
+    pub strong: u8 = 0
+    pub em: u8 = 0
+    pub strike: u8 = 0
+    pub underline: u8 = 0
+    pub link: bool = false
+
+impl InlineState:
+    pub fn modifiers(&self) -> u16:
+        let m: u16 = 0
+        if self.strong > 0:
+            m = m | BOLD()
+        if self.em > 0:
+            m = m | ITALIC()
+        if self.strike > 0:
+            m = m | CROSSED_OUT()
+        if self.underline > 0:
+            m = m | UNDERLINED()
+        m
+
+    pub fn reset_html_counters(&mut self) -> void:
+        self.strong = 0
+        self.em = 0
+        self.strike = 0
+        self.underline = 0
+
+pub fn inc(n: u8) -> u8:
+    if n == 255: n else: n + 1
+
+pub fn dec(n: u8) -> u8:
+    if n == 0: 0 else: n - 1
+
+@derive(Eq, Debug)
+pub enum HtmlKind:
+    Mark
+    Code
+
+@derive(Eq, Debug)
+pub enum HtmlTag:
+    Bold
+    Italic
+    Strike
+    Underline
+    Mark
+    Code
+    Br
+
+fn classify_tag_name(name: string) -> HtmlTag?:
+    match name.lower():
+        "b" => .Some(.Bold)
+        "strong" => .Some(.Bold)
+        "i" => .Some(.Italic)
+        "em" => .Some(.Italic)
+        "s" => .Some(.Strike)
+        "del" => .Some(.Strike)
+        "u" => .Some(.Underline)
+        "ins" => .Some(.Underline)
+        "mark" => .Some(.Mark)
+        "code" => .Some(.Code)
+        "br" => .Some(.Br)
+        _ => .None
+
+fn is_ascii_alnum(c: char) -> bool:
+    cp := c.to_u32()
+    (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+
+fn trim_trailing_slashes(s: string) -> string:
+    let out = s
+    while out.ends_with("/"):
+        out = out.slice(0, out.len() - 1)
+    out
+
+## A recognized inline HTML tag and whether it opens.
+pub fn normalize_html_tag(raw: string) -> (HtmlTag, bool)?:
+    s := raw.trim_start()
+    if !s.starts_with("<"):
+        return .None
+    inner := s.trim_end().strip_prefix("<")?.strip_suffix(">")?
+    let body = inner
+    let is_open = true
+    match inner.strip_prefix("/"):
+        .Some(rest) =>
+            body = rest
+            is_open = false
+        .None => pass
+    body = trim_trailing_slashes(body.trim_end()).trim_end()
+    let end = body.len()
+    for (i, c) in body.char_indices():
+        if !is_ascii_alnum(c):
+            end = i
+            break
+    name := body.slice(0, end)
+    if name.is_empty():
+        return .None
+    tag := classify_tag_name(name)?
+    .Some((tag, is_open))
+
+## The style of plain text given the current inline state.
+pub fn inline_text_style(theme: &MarkdownTheme, blockquote_depth: usize, inline: &InlineState) -> Style:
+    let style = if inline.link:
+        let s = Style::fg(theme.link_text).add_mod(UNDERLINED())
+        if blockquote_depth > 0: s.add_mod(ITALIC()) else: s
+    else if blockquote_depth > 0:
+        Style::fg(theme.blockquote_text).add_mod(ITALIC())
+    else:
+        Style::fg(theme.text)
+    if inline.strong > 0 && !inline.link:
+        style = style.with_fg(theme.strong_text)
+    style.add_mod(inline.modifiers())
+
+pub fn inline_code_span(text: string, theme: &MarkdownTheme) -> Span:
+    Span::styled(" $text ", Style::fg(theme.inline_code_fg).with_bg(theme.inline_code_bg))
+
+pub fn mark_span(text: string, theme: &MarkdownTheme) -> Span:
+    Span::styled(" $text ", Style::fg(theme.mark_fg).with_bg(theme.mark_bg))
+
+# ---- `==mark==` markers ----
+
+@derive(Eq, Debug)
+pub enum Segment:
+    Text(text: string)
+    Mark(text: string)
+
+fn valid_mark_content(content: string) -> bool:
+    !content.is_empty() && !content.contains("\n") && !content.starts_with(" ") && !content.ends_with(" ")
+
+# The first `==x==` whose content is valid: (open position, content length).
+fn find_mark(text: string) -> (usize, usize)?:
+    let from = 0
+    while from <= text.len():
+        rest := text.slice(from, text.len())
+        let .Some(rel) = rest.find("==") else: return .None
+        open := from + rel
+        after := open + 2
+        let .Some(close) = text.slice(after, text.len()).find("==") else: return .None
+        if valid_mark_content(text.slice(after, after + close)):
+            return .Some((open, close))
+        from = open + 2
+    .None
+
+## Split text into plain and `==marked==` pieces.
+pub fn split_marker_segments(text: string) -> List[Segment]:
+    let mut out: List[Segment] = []
+    let rest = text
+    while !rest.is_empty():
+        let .Some((open, len)) = find_mark(rest) else:
+            out.push(.Text(rest))
+            break
+        if open > 0:
+            out.push(.Text(rest.slice(0, open)))
+        out.push(.Mark(rest.slice(open + 2, open + 2 + len)))
+        rest = rest.slice(open + 2 + len + 2, rest.len())
+    out
+
+## Plain text spans with `==marked==` pieces highlighted.
+pub fn push_marker_spans(spans: &mut List[Span], text: string, fallback: Style, theme: &MarkdownTheme) -> void:
+    for seg in split_marker_segments(text):
+        match seg:
+            .Text(t) => spans.push(Span::styled(t, fallback))
+            .Mark(t) => spans.push(mark_span(t, theme))
+
+tests:
+    it("splits marks like Leaf"):
+        assert_equal(split_marker_segments("x == y and ==marked== end"), [Segment.Text("x == y and "), Segment.Mark("marked"), Segment.Text(" end")])
+        assert_equal(split_marker_segments("==one== ==two=="), [Segment.Mark("one"), Segment.Text(" "), Segment.Mark("two")])
+        assert_equal(split_marker_segments("== text =="), [Segment.Text("== text ==")])
+        assert_equal(split_marker_segments("===="), [Segment.Text("====")])
+
+    it("normalizes html tags"):
+        assert_equal(normalize_html_tag("<B>"), .Some((HtmlTag.Bold, true)))
+        assert_equal(normalize_html_tag("</mark>"), .Some((HtmlTag.Mark, false)))
+        assert_equal(normalize_html_tag("<br/>"), .Some((HtmlTag.Br, true)))
+        assert_equal(normalize_html_tag("<kbd>"), .None)

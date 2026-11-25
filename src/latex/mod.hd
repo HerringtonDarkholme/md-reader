@@ -1,0 +1,7 @@
+## Placeholder; replaced by the LaTeX port.
+
+pub fn to_unicode(text: string) -> string: text
+
+pub fn to_superscript(c: char) -> char: c
+
+pub fn to_subscript(c: char) -> char: c

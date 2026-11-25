@@ -1,0 +1,21 @@
+## Placeholder; replaced by the highlighter.
+
+use pkg.style.{Color, Span, Style}
+
+pub fn resolve_language(lang: string) -> string?:
+    if lang.trim() == "": .None else: .Some(lang.trim().lower())
+
+pub fn highlight(code: string, lang: string, syntax_theme: string) -> List[List[Span]]:
+    _ := lang
+    _ := syntax_theme
+    let mut out: List[List[Span]] = []
+    let rest = code
+    while rest != "":
+        match rest.find("\n"):
+            .Some(i) =>
+                out.push([Span::styled(rest.slice(0, i), Style::fg(.Rgb(192, 197, 206)))])
+                rest = rest.slice(i + 1, rest.len())
+            .None =>
+                out.push([Span::styled(rest, Style::fg(.Rgb(192, 197, 206)))])
+                rest = ""
+    out

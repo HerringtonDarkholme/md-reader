@@ -1,0 +1,223 @@
+## Source preprocessing and outline helpers (Leaf's `markdown/frontmatter.rs`,
+## `fences.rs` and `toc.rs`).
+
+# ---- frontmatter ----
+
+## Split YAML-ish frontmatter off `src`: the rest, and the key/value pairs.
+pub fn extract_frontmatter(src: string) -> (string, List[(string, string)]?):
+    let .Some(rest) = src.strip_prefix("---\n") else: return (src, .None)
+    let offset = 4
+    for line in split_inclusive(rest):
+        if line == "---\n" || line == "...\n" || line == "---" || line == "...":
+            block := src.slice(4, offset)
+            content := src.slice(offset + line.len(), src.len())
+            pairs := parse_pairs(block)
+            if pairs.is_empty():
+                return (content, .None)
+            return (content, .Some(pairs))
+        offset += line.len()
+    (src, .None)
+
+## Lines of `text`, each keeping its "\n".
+pub fn split_inclusive(text: string) -> List[string]:
+    let mut out: List[string] = []
+    let start = 0
+    for (i, b) in text.bytes().enumerate():
+        if b == 10:
+            out.push(text.slice(start, i + 1))
+            start = i + 1
+    if start < text.len():
+        out.push(text.slice(start, text.len()))
+    out
+
+## Five or more pairs render as a two-column table.
+pub fn is_vertical(pairs: &List[(string, string)]) -> bool: pairs.len() >= 5
+
+fn is_indented(line: string) -> bool: line.starts_with(" ") || line.starts_with("\t")
+
+fn strip_quotes(s: string) -> string:
+    if s.len() >= 2 && ((s.starts_with("\"") && s.ends_with("\"")) || (s.starts_with("'") && s.ends_with("'"))):
+        return s.slice(1, s.len() - 1)
+    s
+
+fn parse_pairs(block: string) -> List[(string, string)]:
+    let mut pairs: List[(string, string)] = []
+    lines := block.lines()
+    let i = 0
+    while i < lines.len():
+        trimmed := lines[i].trim()
+        if trimmed.is_empty() || trimmed.starts_with("#"):
+            i += 1
+            continue
+        let .Some(colon) = trimmed.find(":") else:
+            i += 1
+            continue
+        key := trimmed.slice(0, colon).trim()
+        raw := trimmed.slice(colon + 1, trimmed.len()).trim()
+        if key.is_empty():
+            i += 1
+            continue
+        if raw == ">-" || raw == ">" || raw == "|" || raw == "|-":
+            let mut parts: List[string] = []
+            i += 1
+            while i < lines.len() && is_indented(lines[i]):
+                part := lines[i].trim()
+                if !part.is_empty():
+                    parts.push(part)
+                i += 1
+            pairs.push((key, parts.join(" ")))
+        else if raw.is_empty():
+            let mut items: List[string] = []
+            i += 1
+            while i < lines.len() && is_indented(lines[i]):
+                part := lines[i].trim()
+                match part.strip_prefix("- "):
+                    .Some(item) => items.push(item.trim())
+                    .None =>
+                        if !part.is_empty():
+                            items.push(part)
+                i += 1
+            pairs.push((key, items.join(", ")))
+        else:
+            pairs.push((key, strip_quotes(raw)))
+            i += 1
+    pairs
+
+# ---- code fences ----
+
+struct Fence:
+    ticks: usize
+    info: string
+    prefix: string
+
+fn parse_fence_line(line: string) -> Fence?:
+    let rest = line
+    let prefix_end = 0
+    while true:
+        trimmed := rest.trim_start()
+        prefix_end += rest.len() - trimmed.len()
+        match trimmed.strip_prefix(">"):
+            .Some(after) =>
+                prefix_end += 1
+                rest = after
+                match rest.strip_prefix(" "):
+                    .Some(a) =>
+                        prefix_end += 1
+                        rest = a
+                    .None => pass
+            .None => break
+    trimmed_rest := rest.trim_start()
+    if rest.len() - trimmed_rest.len() > 3:
+        return .None
+    let ticks = 0
+    for c in trimmed_rest.chars():
+        if c != '`':
+            break
+        ticks += 1
+    if ticks < 3:
+        return .None
+    .Some(Fence { ticks: ticks, info: trimmed_rest.slice(ticks, trimmed_rest.len()).trim(), prefix: line.slice(0, prefix_end) })
+
+fn needs_normalization(src: string) -> bool:
+    let in_fenced = false
+    let fence_len = 0
+    for line in src.lines():
+        let .Some(fi) = parse_fence_line(line) else: continue
+        if !in_fenced && !fi.info.is_empty():
+            in_fenced = true
+            fence_len = fi.ticks
+        else if in_fenced:
+            if !fi.info.is_empty() && fi.ticks >= fence_len:
+                return true
+            if fi.info.is_empty():
+                in_fenced = false
+    false
+
+## Lengthen an outer fence that contains an inner fence of the same length.
+pub fn normalize_code_fences(src: string) -> string:
+    if !needs_normalization(src):
+        return src
+    raw := src.lines()
+    let mut result = raw
+    let changed = false
+    let i = 0
+    while i < raw.len():
+        let .Some(fi) = parse_fence_line(raw[i]) else:
+            i += 1
+            continue
+        if fi.info.is_empty():
+            i += 1
+            continue
+        let max_inner = 0
+        let close: (usize, string)? = .None
+        let j = i + 1
+        let depth = 1
+        while j < raw.len() && depth > 0:
+            match parse_fence_line(raw[j]):
+                .Some(inner) =>
+                    if !inner.info.is_empty():
+                        if inner.ticks > max_inner:
+                            max_inner = inner.ticks
+                        depth += 1
+                    else if depth > 1:
+                        depth -= 1
+                    else:
+                        close = .Some((j, inner.prefix))
+                        depth = 0
+                .None => pass
+            j += 1
+        if max_inner >= fi.ticks:
+            match close:
+                .Some((cl, cl_prefix)) =>
+                    fence := "`".repeat(max_inner + 1)
+                    result[i] = fi.prefix + fence + fi.info
+                    result[cl] = cl_prefix + fence
+                    changed = true
+                .None => pass
+        i = j
+    if changed: result.join("\n") else: src
+
+# ---- table of contents ----
+
+@derive(Eq, Debug)
+pub struct TocEntry:
+    pub level: u8
+    pub title: string
+    pub line: usize
+
+fn distinct_levels(toc: &List[TocEntry]) -> List[u8]:
+    let mut levels: List[u8] = [for e in toc => e.level]
+    levels.sort()
+    levels.dedup()
+    levels
+
+## Keep at most three heading levels, as Leaf's sidebar does.
+pub fn normalize_toc(toc: List[TocEntry]) -> List[TocEntry]:
+    levels := distinct_levels(&toc)
+    if levels.is_empty():
+        return toc
+    keep := if levels.len() > 2: levels[2] else: levels[levels.len() - 1]
+    toc.filter(fn(e): e.level <= keep)
+
+## The root and sub levels shown in the sidebar.
+pub fn toc_levels(toc: &List[TocEntry]) -> (u8, u8?)?:
+    levels := distinct_levels(toc)
+    if levels.is_empty():
+        return .None
+    top := levels[0]
+    let top_count = 0
+    for e in toc:
+        if e.level == top:
+            top_count += 1
+    root_idx := if top_count == 1 && levels.len() >= 2: 1 else: 0
+    .Some((levels[root_idx], levels.get(root_idx + 1)))
+
+tests:
+    it("extracts frontmatter pairs"):
+        let (rest, pairs) = extract_frontmatter("---\ntitle: \"A\"\ntags:\n  - x\n  - y\n---\nbody\n")
+        assert_equal(rest, "body\n")
+        assert_equal(pairs, .Some([("title", "A"), ("tags", "x, y")]))
+
+    it("lengthens nested fences"):
+        assert_equal(normalize_code_fences("```md\n```rust\nx\n```\n```"), "````md\n```rust\nx\n```\n````")
+        assert_equal(normalize_code_fences("```\nplain\n```"), "```\nplain\n```")

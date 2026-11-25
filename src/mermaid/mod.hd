@@ -1,0 +1,12 @@
+## Placeholder; replaced by the Mermaid port.
+
+use pkg.style.{Span, Style}
+use pkg.theme.MarkdownTheme
+
+pub fn render(content: string, max_width: usize) -> string?:
+    _ := content
+    _ := max_width
+    .None
+
+pub fn colorize_line(line: string, theme: &MarkdownTheme) -> List[Span]:
+    [Span::styled(line, Style::fg(theme.mermaid_block_fg))]

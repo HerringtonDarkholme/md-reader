@@ -1,0 +1,154 @@
+## Word wrapping of styled spans behind a prefix (Leaf's `markdown/wrapping.rs`).
+
+use pkg.style.{Line, Span, Style}
+use pkg.width.{clusters, display_width}
+use std.text.StringBuilder
+
+pub fn spans_width(spans: &List[Span]) -> usize:
+    let total = 0
+    for span in spans:
+        total += display_width(span.content)
+    total
+
+struct Wrapper:
+    out: List[Line] = []
+    current: List[Span] = []
+    next_prefix: List[Span] = []
+    width: usize = 0
+    started: bool = false
+    max: usize = 0
+
+impl Wrapper:
+    fn push_current(&mut self) -> void:
+        if !self.started:
+            return
+        let keep = 0
+        for (i, span) in self.current.iter().enumerate():
+            if !span.content.is_empty():
+                keep = i + 1
+        line_spans := self.current.slice(0, keep)
+        carried := self.current.slice(keep, self.current.len())
+        self.out.push(Line::of(line_spans))
+        self.current = [self.next_prefix..., carried...]
+        self.started = false
+        self.width = 0
+
+    fn flush_token(&mut self, token: string, is_space: bool, style: Style) -> void:
+        if token.is_empty():
+            return
+        tw := display_width(token)
+        if is_space:
+            if (self.started || style.bg.is_some()) && self.width + tw <= self.max:
+                self.current.push(Span::styled(token, style))
+                self.width += tw
+                self.started = true
+            return
+        if self.started && self.width + tw > self.max:
+            self.push_current()
+        if tw <= self.max:
+            self.current.push(Span::styled(token, style))
+            self.width += tw
+            self.started = true
+            return
+        let chunk_text = ""
+        let chunk_width = 0
+        for (cluster, cw) in clusters(token):
+            overflow := if self.started: self.width + chunk_width + cw > self.max else: chunk_width + cw > self.max
+            if overflow:
+                if !chunk_text.is_empty():
+                    self.current.push(Span::styled(chunk_text, style))
+                    self.started = true
+                self.push_current()
+                chunk_text = ""
+                chunk_width = 0
+            chunk_text = chunk_text + cluster
+            chunk_width += cw
+        if !chunk_text.is_empty():
+            self.current.push(Span::styled(chunk_text, style))
+            self.width += chunk_width
+            self.started = true
+
+## Wrap `body` to `render_width`, starting the first line with `first_prefix`
+## and each later line with `continuation_prefix`.
+pub fn push_wrapped_prefixed_lines(lines: &mut List[Line], body: List[Span], first_prefix: List[Span], continuation_prefix: List[Span], render_width: usize) -> void:
+    if body.is_empty():
+        return
+    fpw := spans_width(&first_prefix)
+    cpw := spans_width(&continuation_prefix)
+    widest := if fpw > cpw: fpw else: cpw
+    let max_width = if render_width > widest: render_width - widest else: 0
+    if max_width < 8:
+        max_width = 8
+    if spans_width(&body) <= max_width:
+        lines.push(Line::of([first_prefix..., body...]))
+        return
+    let mut w = Wrapper { current: first_prefix, next_prefix: continuation_prefix, max: max_width }
+    for span in body:
+        if span.content.is_empty():
+            w.current.push(span)
+            continue
+        let token = StringBuilder::new()
+        let token_len = 0
+        let token_is_space = false
+        for c in span.content.chars():
+            is_space := c.is_whitespace()
+            if token_len == 0:
+                token_is_space = is_space
+            else if token_is_space != is_space:
+                w.flush_token(token.build(), token_is_space, span.style)
+                token = StringBuilder::new()
+                token_len = 0
+                token_is_space = is_space
+            token.push_char(c)
+            token_len += 1
+        w.flush_token(token.build(), token_is_space, span.style)
+    if w.started:
+        w.out.push(Line::of(w.current))
+    lines.extend(w.out)
+
+## Wrap one code line inside a frame: `│ text…  │`, breaking at any cluster.
+pub fn push_wrapped_code_lines(lines: &mut List[Line], content: List[Span], first_prefix: List[Span], continuation_prefix: List[Span], suffix_style: Style, available: usize) -> void:
+    let mut cells: List[(string, usize, Style)] = []
+    for span in content:
+        for (cluster, cw) in clusters(span.content):
+            cells.push((cluster, cw, span.style))
+    if cells.is_empty():
+        pad := " ".repeat(available + 1)
+        lines.push(Line::of([first_prefix..., Span::raw(" $pad"), Span::styled("│", suffix_style)]))
+        return
+    max_w := if available > 0: available else: 1
+    let pos = 0
+    let first = true
+    while pos < cells.len():
+        prefix := if first: first_prefix else: continuation_prefix
+        first = false
+        row_start := pos
+        let row_width = 0
+        while pos < cells.len():
+            cw := cells[pos]._1
+            if row_width + cw > max_w && row_width > 0:
+                break
+            row_width += cw
+            pos += 1
+        let mut row = [prefix..., Span::raw(" ")]
+        let current_style: Style? = .None
+        let text = StringBuilder::new()
+        let has_text = false
+        for i in row_start..pos:
+            cell := cells[i]
+            same := match current_style:
+                .Some(st) => st == cell._2
+                .None => false
+            if !same && has_text:
+                row.push(Span::styled(text.build(), current_style.unwrap_or(Style {})))
+                text = StringBuilder::new()
+                has_text = false
+            current_style = .Some(cell._2)
+            text.push(cell._0)
+            has_text = true
+        if has_text:
+            row.push(Span::styled(text.build(), current_style.unwrap_or(Style {})))
+        pad := if max_w > row_width: max_w - row_width else: 0
+        row.push(Span::raw(" ".repeat(pad + 1)))
+        row.push(Span::styled("│", suffix_style))
+        lines.push(Line::of(row))

@@ -3,9 +3,10 @@ name = "md-reader"
 
 [capabilities]
 Console = true
+ConsoleInput = true
 Args = true
-Clock = true
-Random = true
+FsRead = true
+Env = true
 
 [dev-capabilities]
 Process = true

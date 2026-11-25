@@ -13,6 +13,14 @@ pub enum Alignment:
     Right
 
 @derive(Eq, Debug)
+pub enum BlockQuoteKind:
+    Note
+    Tip
+    Important
+    Warning
+    Caution
+
+@derive(Eq, Debug)
 pub enum LinkType:
     Inline
     Reference
@@ -30,7 +38,7 @@ pub enum Tag:
     Paragraph
     ## `level` is 1..=6.
     Heading(level: u8, id: string?, classes: List[string])
-    BlockQuote
+    BlockQuote(kind: BlockQuoteKind?)
     ## `fenced` is false for an indented block; `info` is the whole info string.
     CodeBlock(fenced: bool, info: string)
     HtmlBlock
@@ -56,7 +64,7 @@ pub enum Tag:
 pub enum TagEnd:
     Paragraph
     Heading(level: u8)
-    BlockQuote
+    BlockQuote(kind: BlockQuoteKind?)
     CodeBlock
     HtmlBlock
     List(ordered: bool)
