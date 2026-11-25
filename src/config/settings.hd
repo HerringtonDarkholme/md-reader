@@ -1,0 +1,524 @@
+## `config.toml`: loading, lenient values, warnings, and the environment
+## overrides Leaf applies on top (Leaf's `config.rs` and `main.rs`).
+
+use pkg.width.clusters
+use pkg.theme.Preset
+use std.fs.{FsRead, read_text}
+use std.host.{Env, env}
+use std.path.Path
+use super.toml.{Value, parse_toml}
+use super.themes.{CustomThemeConfig, ResolvedTheme, decode_custom_theme, resolve_theme_selection}
+
+pub fn MIN_WIDTH() -> usize:
+    20
+pub fn FILE_HISTORY_LENGTH_MAX() -> i32:
+    50
+
+@derive(Eq, Debug)
+pub enum PickerWidthSpec:
+    Percent(p: u8)
+    Cells(n: u16)
+
+@derive(Eq, Debug)
+pub enum PageScrollSize:
+    Rows(n: usize)
+    Percent(p: usize)
+    KeepRows(n: usize)
+
+@derive(Eq, Debug)
+pub enum PageScrollSizeSetting:
+    Unset
+    Valid(size: PageScrollSize)
+    Invalid
+
+## The settings of `config.toml`; each is absent when not set.
+@derive(Eq, Debug)
+pub struct LeafConfig:
+    pub theme: string? = .None
+    pub editor: string? = .None
+    pub watch: bool? = .None
+    pub width: usize? = .None
+    pub extras: List[string] = []
+    pub main_line_numbers: bool? = .None
+    pub code_line_numbers: bool? = .None
+    pub tab_title_length: i32? = .None
+    pub file_picker_width: PickerWidthSpec? = .None
+    pub toc_filelist_width: PickerWidthSpec? = .None
+    pub file_history_length: i32? = .None
+    pub hyper_link_prefix: string? = .None
+    pub keep_soft_breaks: bool? = .None
+    pub scroll_with_enter: bool? = .None
+    pub page_scroll_size: PageScrollSizeSetting = .Unset
+    ## `[themes.NAME]` custom themes, in file order.
+    pub themes: List[(string, CustomThemeConfig)] = []
+    ## The folder of `config.toml`, for theme file paths.
+    pub config_dir: string? = .None
+
+fn digits_only(text: string) -> bool:
+    text != "" && text.chars().all(fn(c): c.is_ascii_digit())
+
+pub fn parse_picker_width_spec(s0: string) -> PickerWidthSpec?:
+    s := s0.trim().lower()
+    match s.strip_suffix("%"):
+        .Some(num) =>
+            n := num.parse::[u8]().ok()?
+            return if n >= 1 && n <= 100: .Some(.Percent(n)) else: .None
+        .None => pass
+    for suffix in ["cells", "cell"]:
+        match s.strip_suffix(suffix):
+            .Some(num) =>
+                n := num.parse::[u16]().ok()?
+                return if n >= 1: .Some(.Cells(n)) else: .None
+            .None => pass
+    .None
+
+fn positive(text: string) -> usize?:
+    if !digits_only(text):
+        return .None
+    n := text.parse::[usize]().ok()?
+    if n > 0: .Some(n) else: .None
+
+pub fn parse_page_scroll_size(value: string) -> PageScrollSize?:
+    match value.strip_suffix("%"):
+        .Some(percent) =>
+            return positive(percent).map(fn(p): PageScrollSize.Percent(p))
+        .None => pass
+    rows := value.strip_suffix("rows")?
+    match rows.strip_prefix("-"):
+        .Some(keep) =>
+            positive(keep).map(fn(n): PageScrollSize.KeepRows(n))
+        .None =>
+            positive(rows).map(fn(n): PageScrollSize.Rows(n))
+
+## A single non-space character, or empty.
+pub fn is_valid_hyper_link_prefix(prefix: string) -> bool:
+    clusters(prefix).len() <= 1 && !prefix.chars().any(fn(c): c.is_whitespace())
+
+fn type_error(key: string, expected: string, found: &Value) -> string:
+    "invalid type: ${found.type_name()}, expected $expected for key `$key`"
+
+fn opt_string(table: &Value, key: string) -> Result[string?, string]:
+    match table.get(key):
+        .None => .Ok(.None)
+        .Some(.Str(text)) => .Ok(.Some(text))
+        .Some(other) => .Err(type_error(key, "a string", &other))
+
+fn opt_bool(table: &Value, key: string) -> Result[bool?, string]:
+    match table.get(key):
+        .None => .Ok(.None)
+        .Some(.Bool(b)) => .Ok(.Some(b))
+        .Some(other) => .Err(type_error(key, "a boolean", &other))
+
+fn opt_usize(table: &Value, key: string) -> Result[usize?, string]:
+    match table.get(key):
+        .None => .Ok(.None)
+        .Some(.Int(n)) =>
+            if n < 0:
+                return .Err("invalid value: integer `$n`, expected usize for key `$key`")
+            .Ok(.Some(usize(n)))
+        .Some(other) => .Err(type_error(key, "usize", &other))
+
+## Any value; only an integer that fits `i32` counts.
+fn lenient_i32(table: &Value, key: string) -> i32?:
+    match table.get(key):
+        .Some(.Int(n)) =>
+            if n >= -2147483648 && n <= 2147483647: .Some(i32(n)) else: .None
+        _ => .None
+
+fn lenient_picker_width(table: &Value, key: string) -> PickerWidthSpec?:
+    match table.get(key):
+        .Some(.Str(text)) => parse_picker_width_spec(text)
+        _ => .None
+
+fn string_list(table: &Value, key: string) -> Result[List[string], string]:
+    match table.get(key):
+        .None => .Ok([])
+        .Some(.Array(items)) =>
+            let mut out: List[string] = []
+            for item in items:
+                match item:
+                    .Str(text) => out.push(text)
+                    other => return .Err(type_error(key, "a string", &other))
+            .Ok(out)
+        .Some(other) => .Err(type_error(key, "a sequence", &other))
+
+fn custom_themes(table: &Value) -> Result[List[(string, CustomThemeConfig)], string]:
+    match table.get("themes"):
+        .None => .Ok([])
+        .Some(.Table(entries)) =>
+            let mut out: List[(string, CustomThemeConfig)] = []
+            for (name, value) in entries:
+                out.push((name, decode_custom_theme(&value)?))
+            .Ok(out)
+        .Some(other) => .Err(type_error("themes", "a map", &other))
+
+## Decode a parsed `config.toml`. A value of the wrong type fails the whole
+## file, as serde does; the lenient settings never fail.
+pub fn decode_config(table: &Value) -> Result[LeafConfig, string]:
+    page := match table.get("page-scroll-size"):
+        .None => PageScrollSizeSetting.Unset
+        .Some(.Str(text)) =>
+            match parse_page_scroll_size(text):
+                .Some(size) => PageScrollSizeSetting.Valid(size)
+                .None => PageScrollSizeSetting.Invalid
+        .Some(_) => PageScrollSizeSetting.Invalid
+    .Ok(
+        LeafConfig {
+            theme: opt_string(table, "theme")?,
+            editor: opt_string(table, "editor")?,
+            watch: opt_bool(table, "watch")?,
+            width: opt_usize(table, "width")?,
+            extras: string_list(table, "extras")?,
+            main_line_numbers: opt_bool(table, "main-line-numbers")?,
+            code_line_numbers: opt_bool(table, "code-line-numbers")?,
+            tab_title_length: lenient_i32(table, "tab-title-length"),
+            file_picker_width: lenient_picker_width(table, "file-picker-width"),
+            toc_filelist_width: lenient_picker_width(table, "toc-filelist-width"),
+            file_history_length: lenient_i32(table, "file-history-length"),
+            hyper_link_prefix: opt_string(table, "hyper-link-prefix")?,
+            keep_soft_breaks: opt_bool(table, "keep-soft-breaks")?,
+            scroll_with_enter: opt_bool(table, "scroll-with-enter")?,
+            page_scroll_size: page,
+            themes: custom_themes(table)?,
+        },
+    )
+
+fn non_empty(value: string?) -> string?:
+    value.filter(fn(s): *s != "")
+
+## `$XDG_CONFIG_HOME/leaf/config.toml`, else `$HOME/.config/leaf/config.toml`.
+pub fn config_path() -> string? $ Env:
+    base := match non_empty(env("XDG_CONFIG_HOME")):
+        .Some(dir) => dir
+        .None => "${env("HOME")?}/.config"
+    .Some("${Path(base).join("leaf").join("config.toml")}")
+
+## The `themes/` folder next to `config.toml`.
+pub fn themes_dir() -> string? $ Env:
+    path := config_path()?
+    .Some("${Path(Path(path).parent()?.to_string()).join("themes")}")
+
+fn parent_dir(path: string) -> string?:
+    Path(path).parent().map(fn(p): p.to_string())
+
+pub fn is_valid_tab_title_length(n: i32) -> bool:
+    n == -1 || n >= 20
+
+## Settings given on the command line, which silence config warnings.
+pub struct CliOverrides:
+    pub width: usize? = .None
+    pub theme: string? = .None
+
+## Check a decoded config and collect warnings, as Leaf does after loading.
+pub fn validate_config!(
+    config: &mut LeafConfig,
+    overrides: &CliOverrides,
+) -> List[string] $ Env + FsRead:
+    let mut warnings: List[string] = []
+    match config.page_scroll_size:
+        .Invalid => warnings.push("page-scroll-size is invalid, using default (20rows)")
+        _ => pass
+    leaf_theme_set := non_empty(env("LEAF_THEME")).is_some()
+    if overrides.theme.is_none() && !leaf_theme_set:
+        match config.theme:
+            .Some(name) =>
+                match resolve_theme_selection!(
+                    name,
+                    &config.themes,
+                    config.config_dir,
+                    themes_dir(),
+                ):
+                    .Err(message) => warnings.push("$message in config, using default")
+                    .Ok(_) => pass
+            .None => pass
+    leaf_width_set := match env("LEAF_WIDTH"):
+        .Some(v) =>
+            v.parse::[usize]().map(fn(w): w >= 20).unwrap_or(false)
+        .None => false
+    if overrides.width.is_none() && !leaf_width_set:
+        match config.width:
+            .Some(w) if w < 20 =>
+                warnings.push("width=$w in config is below minimum (20), will use 20")
+            _ => pass
+    tab_env_set := match env("LEAF_TAB_TITLE_LENGTH"):
+        .Some(v) =>
+            v.parse::[i32]().map(fn(n): is_valid_tab_title_length(n)).unwrap_or(false)
+        .None => false
+    if !tab_env_set:
+        match config.tab_title_length:
+            .Some(n) if n >= 0 && n < 20 =>
+                warnings.push("tab-title-length is invalid, no truncation applied")
+            _ => pass
+    match config.hyper_link_prefix:
+        .Some(prefix) if !is_valid_hyper_link_prefix(prefix) =>
+            config.hyper_link_prefix = .None
+            warnings.push("hyper-link-prefix must be a single non-space character, using \"#\"")
+        _ => pass
+    warnings
+
+## Parse config text read from `path` and validate it.
+pub fn load_config_text!(
+    text: string,
+    path: string,
+    overrides: &CliOverrides,
+) -> (LeafConfig, string?) $ Env + FsRead:
+    let mut config = match (
+        parse_toml(text)
+            .map_err(fn(e): e.to_string())
+            .and_then(fn(table): decode_config(&table))
+    ):
+        .Ok(config) => config
+        .Err(_) => return (LeafConfig {}, .Some("Could not parse config.toml, using defaults"))
+    config.config_dir = parent_dir(path)
+    warnings := validate_config!(&mut config, overrides)
+    (config, if warnings.is_empty(): .None else: .Some(warnings.join("; ")))
+
+## Load `config.toml`: defaults when it is missing, and one warning line
+## (or `.None`) for whatever was wrong with it.
+pub fn load_config!(overrides: &CliOverrides) -> (LeafConfig, string?) $ Env + FsRead:
+    let .Some(path) = config_path() else:
+        return (LeafConfig {}, .None)
+    text := match read_text!(Path(path)):
+        .Ok(text) => text
+        .Err(_) => return (LeafConfig {}, .None)
+    load_config_text!(text, path, overrides)
+
+## Resolve a theme name as Leaf does for its source: from the command line
+## or `LEAF_THEME` (`from_config` false: relative paths from the current
+## folder), or from `config.toml` (relative to its folder).
+pub fn resolve_theme!(
+    name: string,
+    config: &LeafConfig,
+    from_config: bool,
+) -> Result[ResolvedTheme, string] $ Env + FsRead:
+    base_dir := if from_config: config.config_dir else: .None
+    resolve_theme_selection!(name, &config.themes, base_dir, themes_dir())
+
+## The theme to use: `--theme` (an error is fatal) > `LEAF_THEME` > the
+## config's theme > the default. A bad `LEAF_THEME` or config theme falls
+## back to the default.
+pub fn select_theme!(
+    cli_theme: string?,
+    config: &LeafConfig,
+) -> Result[ResolvedTheme, string] $ Env + FsRead:
+    match cli_theme:
+        .Some(name) => return resolve_theme!(name, config, false)
+        .None => pass
+    match non_empty(env("LEAF_THEME")):
+        .Some(name) =>
+            return .Ok(resolve_theme!(name, config, false).unwrap_or(ResolvedTheme::default()))
+        .None => pass
+    match config.theme:
+        .Some(name) => .Ok(resolve_theme!(name, config, true).unwrap_or(ResolvedTheme::default()))
+        .None => .Ok(ResolvedTheme::default())
+
+fn env_bool(name: string) -> bool? $ Env:
+    match env(name):
+        .Some("1") => .Some(true)
+        .Some("0") => .Some(false)
+        _ => .None
+
+fn at_least_min_width(w: usize) -> usize:
+    if w < 20: 20 else: w
+
+## `--width` > `LEAF_WIDTH` (at least 20) > the config width (raised to 20).
+pub fn resolve_width(cli_width: usize?, config_width: usize?) -> usize? $ Env:
+    match cli_width:
+        .Some(w) => return .Some(w)
+        .None => pass
+    match env("LEAF_WIDTH"):
+        .Some(v) =>
+            match v.parse::[usize]():
+                .Ok(w) if w >= 20 => return .Some(w)
+                _ => pass
+        .None => pass
+    config_width.map(at_least_min_width)
+
+## Line numbers in code blocks: `LEAF_CODE_LINE_NUMBERS` > config > on.
+pub fn resolve_code_line_numbers(config_value: bool?) -> bool $ Env:
+    env_bool("LEAF_CODE_LINE_NUMBERS").or(config_value).unwrap_or(true)
+
+## Line numbers in the main view and the diff gutter: `LEAF_MAIN_LINE_NUMBERS` > config > off.
+pub fn resolve_main_line_numbers(config_value: bool?) -> bool $ Env:
+    env_bool("LEAF_MAIN_LINE_NUMBERS").or(config_value).unwrap_or(false)
+
+## Keep soft line breaks: `LEAF_KEEP_SOFT_BREAKS` > config > on.
+pub fn resolve_keep_soft_breaks(config_value: bool?) -> bool $ Env:
+    env_bool("LEAF_KEEP_SOFT_BREAKS").or(config_value).unwrap_or(true)
+
+## The link marker: the config's valid prefix, else `#`.
+pub fn resolve_hyper_link_prefix(config: &LeafConfig) -> string:
+    match config.hyper_link_prefix:
+        .Some(prefix) if is_valid_hyper_link_prefix(prefix) => prefix
+        _ => "#"
+
+tests:
+    use pkg.style.rgb
+    use std.fs.{FsWrite, MemoryFs, create_dir_all, write_text}
+    use std.host.ScriptedEnv
+
+    fn user_config() -> string:
+        "# leaf configuration file\n#\n# Copy this file to your config directory:\n#   Linux / macOS / Termux:  ~/.config/leaf/config.toml\n#   Windows:                 %APPDATA%\\leaf\\config.toml\n#\n# On Linux / macOS, \$XDG_CONFIG_HOME/leaf/config.toml is used if set.\n#\n# All settings are optional. If a setting is missing or the file\n# does not exist, leaf uses its built-in defaults.\n# Command-line arguments always take priority over this file.\n\n# Color theme\n# Built-in themes: arctic, forest, ocean, solarized-dark\n# Or set this to a custom theme file path.\n# Relative paths are resolved from this config file's directory.\n# Priority: --theme flag > LEAF_THEME > this setting > ocean\n# Default: ocean\ntheme = \"theme.toml\"\n\n# Custom theme example:\n# theme = \"/path/to/custom-theme.toml\"\n#\n# On Windows, use single quotes to avoid escaping backslashes:\n# theme = 'C:\\path\\to\\custom-theme.toml'\n#\n# See gruvbox.toml in the repository for a complete example.\n\n# Default editor for Ctrl+E\n# Any editor name available in PATH: nano, vim, nvim, micro,\n# hx, emacs, code, subl, gedit, kate, mousepad, zed, etc.\n#\n# For paths with spaces, just write the path:\n# editor = 'C:\\Program Files\\Notepad++\\notepad++.exe'\n#\n# For paths with spaces AND arguments, use inner quotes:\n# editor = '\"C:\\Program Files\\Notepad++\\notepad++.exe\" --some-flag'\n#\n# Use {\$line} to open the editor at the viewport middle line (Ctrl+E):\n# editor = 'nano +{\$line}'\neditor = 'vim +{\$line}'\n#\n# Also, {\$path} offers more customization options:\n# editor = 'code -g {\$path}:{\$line}'\n#\n# Priority: --editor flag > LEAF_EDITOR > this setting > EDITOR > nano (notepad on Windows)\n# editor = \"nano\"\n\n# Maximum content width (number of columns)\n# Limits how wide the rendered content can be.\n# Useful on wide terminals for better readability.\n# Priority: --width flag > LEAF_WIDTH > this setting > terminal width\n# Minimum: 20\n# Default: terminal width (no limit)\n# width = 80\n\n# Watch mode: automatically reload when the file changes\n# Only applies when opening a file (ignored for stdin)\n# Default: false\nwatch = true\n\n# Extra file types shown in the file picker\n# Add other extensions to also show them (without the dot).\n# Code files (py, sh, css, html...) get syntax highlighting.\n# Text files (txt, csv, log...) are rendered as plain Markdown.\n# Default: [] (Markdown only)\n# extras = [\"txt\", \"csv\", \"rs\", \"java\", \"json\", \"yaml\"]\n\n# Width of the file picker (fuzzy + file browser)\n# Accepted formats:\n#   \"NN%\":     percent of terminal width, converted to cells (ceil)\n#   \"NNcells\": absolute number of terminal cells\n# The final width is always capped by (terminal_width - 2) cells.\n#\n# Priority: LEAF_FILE_PICKER_WIDTH > this setting > default (\"78cells\")\n# Minimum: 78 cells. Applies to both formats.\n# Default: \"78cells\"\n# file-picker-width = \"78cells\"\n\n# Show line numbers in the main document by default\n# Can still be toggled interactively with 'l' or 'Shift+L'.\n# Priority: LEAF_MAIN_LINE_NUMBERS > this setting > default (false)\n# Accepted env values: 1 = true, 0 = false (other values ignored)\n# Default: false\n# main-line-numbers = false\n\n# Show line numbers inside fenced code blocks\n# Only affects code block gutters, the main document line numbers are independent.\n# Priority: LEAF_CODE_LINE_NUMBERS > this setting > default (true)\n# Accepted env values: 1 = true, 0 = false (other values ignored)\n# Default: true\n# code-line-numbers = true\n\n# Maximum tab title length (in characters)\n# Controls the tab title of the terminal: \"leaf: <filename>\".\n# When the filename is long, it is truncated: \"leaf: prefix...ext\".\n# Priority: LEAF_TAB_TITLE_LENGTH > this setting > default (-1)\n# Minimum accepted: 20. Any other value falls back to no truncation.\n# Default: -1 (no truncation)\n# tab-title-length = -1\n\n# Maximum number of recently opened files to keep in history\n# History is stored in \"history.toml\" next to this config file.\n# Maximum accepted: 50. Values above are clamped.\n# Default: 0 (disables history recording)\n# file-history-length = 0\n\n# Prefix shown before Markdown link text, like #leaf for [leaf](url)\n# Any single non-space character. Set to \"\" to show no prefix.\n# Default: \"#\"\n# hyper-link-prefix = \"#\"\n"
+
+    fn user_theme() -> string:
+        "base = \"solarized-dark\"\nsyntax = \"Solarized (light)\"\n\n[ui]\ntoc_bg = \"#eee8d5\"\ntoc_border = \"#93a1a1\"\ncontent_bg = \"#fdf6e3\"\nscrollbar_hover = \"#b58900\"\nstatus_bg = \"#eee8d5\"\nstatus_separator = \"#93a1a1\"\nstatus_brand_fg = \"#fdf6e3\"\nstatus_brand_bg = \"#b58900\"\nstatus_filename_fg = \"#586e75\"\nstatus_filename_bg = \"#e3dcc6\"\nstatus_watch_fg = \"#859900\"\nstatus_watch_bg = \"#e9e8c1\"\nstatus_reloaded_fg = \"#fdf6e3\"\nstatus_reloaded_bg = \"#859900\"\nstatus_search_fg = \"#b58900\"\nstatus_search_bg = \"#e3dcc6\"\nstatus_success_fg = \"#859900\"\nstatus_success_bg = \"#e9e8c1\"\nstatus_warning_fg = \"#b58900\"\nstatus_error_fg = \"#dc322f\"\nstatus_error_bg = \"#f8d9c8\"\nstatus_shortcut_fg = \"#93a1a1\"\nstatus_percent_fg = \"#b58900\"\ntoc_hover_fg = \"#073642\"\ntoc_header_fg = \"#93a1a1\"\ntoc_active_bg = \"#e3dcc6\"\ntoc_inactive_bg = \"#eee8d5\"\ntoc_accent = \"#cb4b16\"\ntoc_index_inactive = \"#93a1a1\"\ntoc_primary_active = \"#073642\"\ntoc_primary_inactive = \"#586e75\"\ntoc_secondary_inactive = \"#93a1a1\"\ntoc_secondary_text_active = \"#586e75\"\ntoc_secondary_text_inactive = \"#93a1a1\"\n\n[markdown]\nsearch_highlight_bg = \"#e3dcc6\"\nsearch_match_bg = \"#b58900\"\ncode_gutter = \"#93a1a1\"\nblockquote_marker = \"#93a1a1\"\nlist_level_1 = \"#859900\"\nlist_level_2 = \"#268bd2\"\nlist_level_3 = \"#d33682\"\nordered_list = \"#b58900\"\ntable_border = \"#93a1a1\"\ntable_separator = \"#d3cbb7\"\ntable_header = \"#b58900\"\ntable_cell = \"#657b83\"\nheading_1 = \"#b58900\"\nheading_2 = \"#859900\"\nheading_3 = \"#268bd2\"\nheading_4 = \"#d33682\"\nheading_other = \"#cb4b16\"\nheading_underline = \"#d3cbb7\"\ncode_frame = \"#93a1a1\"\ncode_label = \"#93a1a1\"\ninline_code_fg = \"#cb4b16\"\ninline_code_bg = \"#eee8d5\"\nrule = \"#d3cbb7\"\nlink_icon = \"#268bd2\"\nlink_text = \"#268bd2\"\nlink_hover = \"#2aa198\"\nblockquote_text = \"#839496\"\ntext = \"#657b83\"\nstrong_text = \"#073642\"\nlatex_inline_fg = \"#d33682\"\nlatex_inline_bg = \"#eee8d5\"\nlatex_block_fg = \"#d33682\"\nmermaid_keyword = \"#cb4b16\"\nmermaid_arrow = \"#268bd2\"\nmermaid_label = \"#859900\"\nmermaid_block_fg = \"#657b83\"\nmark_fg = \"#073642\"\nmark_bg = \"#e7d59f\"\ntask_checked = \"#859900\"\ntask_unchecked = \"#93a1a1\"\nalert_note = \"#268bd2\"\nalert_tip = \"#859900\"\nalert_important = \"#6c71c4\"\nalert_warning = \"#b58900\"\nalert_caution = \"#dc322f\"\nfootnote_ref = \"#268bd2\"\nfootnote_text = \"#839496\"\n"
+
+    fn default_config() -> string:
+        "# leaf configuration file\n#\n# Copy this file to your config directory:\n#   Linux / macOS / Termux:  ~/.config/leaf/config.toml\n#   Windows:                 %APPDATA%\\leaf\\config.toml\n#\n# On Linux / macOS, \$XDG_CONFIG_HOME/leaf/config.toml is used if set.\n#\n# All settings are optional. If a setting is missing or the file\n# does not exist, leaf uses its built-in defaults.\n# Command-line arguments always take priority over this file.\n\n# Color theme\n# Built-in themes: arctic, forest, ocean, solarized-dark\n# Or set this to a custom theme file path.\n# Relative paths are resolved from this config file's directory.\n# Or set this to the name of a file in the themes folder next to this file,\n# e.g. \"rose-pine-moon\" for themes/rose-pine-moon.toml.\n# Priority: --theme flag > LEAF_THEME > this setting > ocean\n# Default: ocean\ntheme = \"ocean\"\n\n# Custom theme example:\n# theme = \"/path/to/custom-theme.toml\"\n#\n# On Windows, use single quotes to avoid escaping backslashes:\n# theme = 'C:\\path\\to\\custom-theme.toml'\n#\n# See gruvbox.toml in the repository for a complete example.\n\n# Default editor for Ctrl+E\n# Any editor name available in PATH: nano, vim, nvim, micro,\n# hx, emacs, code, subl, gedit, kate, mousepad, zed, etc.\n#\n# For paths with spaces, just write the path:\n# editor = 'C:\\Program Files\\Notepad++\\notepad++.exe'\n#\n# For paths with spaces AND arguments, use inner quotes:\n# editor = '\"C:\\Program Files\\Notepad++\\notepad++.exe\" --some-flag'\n#\n# Use {\$line} to open the editor at the viewport middle line (Ctrl+E):\n# editor = 'nano +{\$line}'\n# editor = 'nvim +{\$line} +\"normal! zz\"'\n#\n# Also, {\$path} offers more customization options:\n# editor = 'code -g {\$path}:{\$line}'\n#\n# Priority: --editor flag > LEAF_EDITOR > this setting > EDITOR > nano (notepad on Windows)\n# editor = \"nano\"\n\n# Maximum content width (number of columns)\n# Limits how wide the rendered content can be.\n# Useful on wide terminals for better readability.\n# Priority: --width flag > LEAF_WIDTH > this setting > terminal width\n# Minimum: 20\n# Default: terminal width (no limit)\n# width = 80\n\n# Watch mode: automatically reload when the file changes\n# Only applies when opening a file (ignored for stdin)\n# Default: false\nwatch = false\n\n# Extra file types shown in the file picker\n# Add other extensions to also show them (without the dot).\n# Code files (py, sh, css, html...) get syntax highlighting.\n# Text files (txt, csv, log...) are rendered as plain Markdown.\n# Default: [] (Markdown only)\n# extras = [\"txt\", \"csv\", \"rs\", \"java\", \"json\", \"yaml\"]\n\n# Width of the file picker (fuzzy + file browser)\n# Accepted formats:\n#   \"NN%\":     percent of terminal width, converted to cells (ceil)\n#   \"NNcells\": absolute number of terminal cells\n# The final width is always capped by (terminal_width - 2) cells.\n#\n# Priority: LEAF_FILE_PICKER_WIDTH > this setting > default (\"78cells\")\n# Minimum: 78 cells. Applies to both formats.\n# Default: \"78cells\"\n# file-picker-width = \"78cells\"\n\n# Width of the TOC and file-list side panels\n# Accepted formats:\n#   \"NN%\":     percent of terminal width, converted to cells (ceil)\n#   \"NNcells\": absolute number of terminal cells\n# The final width is capped by (terminal_width / 2) cells.\n#\n# Priority: LEAF_TOC_FILELIST_WIDTH > this setting > default (\"30cells\")\n# Minimum: 20 cells. Maximum: 50% of terminal width.\n# Default: \"30cells\"\n# toc-filelist-width = \"30cells\"\n\n# Show line numbers in the main document by default\n# Can still be toggled interactively with 'l' or 'Shift+L'.\n# Priority: LEAF_MAIN_LINE_NUMBERS > this setting > default (false)\n# Accepted env values: 1 = true, 0 = false (other values ignored)\n# Default: false\n# main-line-numbers = false\n\n# Show line numbers inside fenced code blocks\n# Only affects code block gutters, the main document line numbers are independent.\n# Priority: LEAF_CODE_LINE_NUMBERS > this setting > default (true)\n# Accepted env values: 1 = true, 0 = false (other values ignored)\n# Default: true\n# code-line-numbers = true\n\n# Keep soft line breaks inside paragraphs\n# Set to false to join paragraph lines and re-wrap them to the content width.\n# Can still be toggled interactively with 'Shift+B'.\n# Priority: LEAF_KEEP_SOFT_BREAKS > this setting > default (true)\n# Accepted env values: 1 = true, 0 = false (other values ignored)\n# Default: true\n# keep-soft-breaks = true\n\n# Maximum tab title length (in characters)\n# Controls the tab title of the terminal: \"leaf: <filename>\".\n# When the filename is long, it is truncated: \"leaf: prefix...ext\".\n# Priority: LEAF_TAB_TITLE_LENGTH > this setting > default (-1)\n# Minimum accepted: 20. Any other value falls back to no truncation.\n# Default: -1 (no truncation)\n# tab-title-length = -1\n\n# Maximum number of recently opened files to keep in history\n# History is stored in \"history.toml\" next to this config file.\n# Maximum accepted: 50. Values above are clamped.\n# Default: 0 (disables history recording)\n# file-history-length = 0\n\n# Prefix shown before Markdown link text, like #leaf for [leaf](url)\n# Any single non-space character. Set to \"\" to show no prefix.\n# Default: \"#\"\n# hyper-link-prefix = \"#\"\n\n# Scroll the preview with Enter\n# Enter scrolls down and Alt+Enter scrolls up, one line at a time.\n# During an active search, Enter still jumps to the next match.\n# Some terminals capture Alt+Enter (e.g. Windows Terminal toggles fullscreen),\n# and macOS terminals need \"Use Option as Meta\" enabled for Alt to work.\n# Default: false\n# scroll-with-enter = false\n\n# Scroll distance for u/d and PageUp/PageDown keys\n# Accepted formats:\n#   \"NN%\":     viewport percentage\n#   \"NNrows\":  fixed number of rows\n#   \"-NNrows\": keep NN rows visible as overlap\n# Percentages above 100 are allowed. Invalid values use the default.\n# Default: \"20rows\"\n# page-scroll-size = \"20rows\"\n"
+
+    fn gruvbox() -> string:
+        "base = \"ocean\"\nsyntax = \"base16-ocean.dark\"\n\n[ui]\ntoc_bg = \"#1d2021\"\ntoc_border = \"#504945\"\ncontent_bg = \"#282828\"\nscrollbar_hover = \"#fabd2f\"\nstatus_bg = \"#1d2021\"\nstatus_separator = \"#928374\"\nstatus_brand_fg = \"#282828\"\nstatus_brand_bg = \"#fabd2f\"\nstatus_filename_fg = \"#ebdbb2\"\nstatus_filename_bg = \"#3c3836\"\nstatus_watch_fg = \"#b8bb26\"\nstatus_watch_bg = \"#32361a\"\nstatus_reloaded_fg = \"#282828\"\nstatus_reloaded_bg = \"#b8bb26\"\nstatus_search_fg = \"#fabd2f\"\nstatus_search_bg = \"#3c3836\"\nstatus_success_fg = \"#b8bb26\"\nstatus_success_bg = \"#32361a\"\nstatus_warning_fg = \"#fabd2f\"\nstatus_error_fg = \"#fb4934\"\nstatus_error_bg = \"#3c1f1e\"\nstatus_shortcut_fg = \"#928374\"\nstatus_percent_fg = \"#fabd2f\"\nstatus_dot_fg = \"#928374\"\ntoc_hover_fg = \"#fbf1c7\"\ntoc_header_fg = \"#928374\"\ntoc_active_bg = \"#3c3836\"\ntoc_inactive_bg = \"#1d2021\"\ntoc_accent = \"#fe8019\"\ntoc_index_inactive = \"#665c54\"\ntoc_primary_active = \"#fbf1c7\"\ntoc_primary_inactive = \"#d5c4a1\"\ntoc_secondary_inactive = \"#665c54\"\ntoc_secondary_text_active = \"#ebdbb2\"\ntoc_secondary_text_inactive = \"#928374\"\n\n[markdown]\nsearch_highlight_bg = \"#665c54\"\nsearch_match_bg = \"#fabd2f\"\ncode_gutter = \"#665c54\"\nblockquote_marker = \"#928374\"\nlist_level_1 = \"#b8bb26\"\nlist_level_2 = \"#83a598\"\nlist_level_3 = \"#d3869b\"\nordered_list = \"#fabd2f\"\ntable_border = \"#665c54\"\ntable_separator = \"#504945\"\ntable_header = \"#fabd2f\"\ntable_cell = \"#ebdbb2\"\nheading_1 = \"#fabd2f\"\nheading_2 = \"#b8bb26\"\nheading_3 = \"#83a598\"\nheading_4 = \"#d3869b\"\nheading_other = \"#fe8019\"\nheading_underline = \"#504945\"\ncode_frame = \"#665c54\"\ncode_label = \"#928374\"\ninline_code_fg = \"#fe8019\"\ninline_code_bg = \"#3c3836\"\nrule = \"#504945\"\nlink_icon = \"#83a598\"\nlink_text = \"#83a598\"\nlink_hover = \"#b8d4c0\"\nblockquote_text = \"#d5c4a1\"\ntext = \"#ebdbb2\"\nstrong_text = \"#fbf1c7\"\nlatex_inline_fg = \"#d3869b\"\nlatex_inline_bg = \"#3c3836\"\nlatex_block_fg = \"#d3869b\"\nmermaid_keyword = \"#fe8019\"\nmermaid_arrow = \"#83a598\"\nmermaid_label = \"#b8bb26\"\nmermaid_block_fg = \"#ebdbb2\"\nmark_fg = \"#ebdbb2\"\nmark_bg = \"#79740e\"\ntask_checked = \"#b8bb26\"\ntask_unchecked = \"#928374\"\nalert_note = \"#83a598\"\nalert_tip = \"#b8bb26\"\nalert_important = \"#d3869b\"\nalert_warning = \"#fabd2f\"\nalert_caution = \"#fb4934\"\nfootnote_ref = \"#83a598\"\nfootnote_text = \"#d5c4a1\"\n\n[diff]\nfile_separator_fg = \"#ebdbb2\"\ntree_tag_change = \"#e5a978\"\ntree_tag_renamed = \"#8cbeff\"\n"
+
+    fn home_env() -> ScriptedEnv:
+        ScriptedEnv::new({ "HOME": "/home/u" })
+
+    fn setup_fs!() -> *mut MemoryFs:
+        fs := MemoryFs::new()
+        $.with(FsWrite=fs):
+            assert(create_dir_all!(Path("/home/u/.config/leaf/themes")).is_ok())
+            assert(write_text!(Path("/home/u/.config/leaf/config.toml"), user_config()).is_ok())
+            assert(write_text!(Path("/home/u/.config/leaf/theme.toml"), user_theme()).is_ok())
+            assert(write_text!(Path("/home/u/.config/leaf/themes/gruvbox.toml"), gruvbox()).is_ok())
+        fs
+
+    it("the shipped default config decodes"):
+        config := decode_config(&parse_toml(default_config()).expect("toml")).expect("config")
+        assert_equal(config, LeafConfig { theme: .Some("ocean"), watch: .Some(false) })
+
+    it("loads the user's config and its custom theme file"):
+        fs := setup_fs!()
+        $.with(Env=home_env(), FsRead=fs):
+            let (config, warning) = load_config!(&CliOverrides {})
+            assert_equal(warning, .None)
+            assert_equal(config.theme, .Some("theme.toml"))
+            assert_equal(config.editor, .Some("vim +{\$line}"))
+            assert_equal(config.watch, .Some(true))
+            assert_equal(config.config_dir, .Some("/home/u/.config/leaf"))
+            theme := select_theme!(.None, &config).expect("theme")
+            assert_equal(theme.name, "theme")
+            assert_equal(theme.preset, .SolarizedDark)
+            assert_equal(theme.app.syntax_theme_name, "Solarized (light)")
+            assert_equal(theme.app.markdown.heading_1, rgb(181, 137, 0))
+
+    it("finds a theme in the themes folder by name"):
+        fs := setup_fs!()
+        env := ScriptedEnv::new({ "XDG_CONFIG_HOME": "/home/u/.config", "HOME": "/elsewhere" })
+        $.with(Env=env, FsRead=fs):
+            assert_equal(config_path(), .Some("/home/u/.config/leaf/config.toml"))
+            assert_equal(themes_dir(), .Some("/home/u/.config/leaf/themes"))
+            gruv := select_theme!(.Some("gruvbox"), &LeafConfig {}).expect("themes folder")
+            assert_equal(gruv.app.markdown.heading_1, rgb(250, 189, 47))
+
+    it("theme priority: --theme, then LEAF_THEME, then config"):
+        fs := setup_fs!()
+        config := LeafConfig { theme: .Some("forest") }
+        $.with(Env=ScriptedEnv::new({ "HOME": "/home/u", "LEAF_THEME": "arctic" }), FsRead=fs):
+            assert_equal(
+                select_theme!(.Some("solarized"), &config).map(fn(t): t.preset),
+                .Ok(Preset.SolarizedDark),
+            )
+            assert_equal(select_theme!(.None, &config).map(fn(t): t.preset), .Ok(Preset.Arctic))
+            assert(select_theme!(.Some("nope"), &config).is_err())
+        $.with(Env=ScriptedEnv::new({ "HOME": "/home/u", "LEAF_THEME": "nope" }), FsRead=fs):
+            assert_equal(select_theme!(.None, &config).map(fn(t): t.preset), .Ok(Preset.OceanDark))
+        $.with(Env=home_env(), FsRead=fs):
+            assert_equal(select_theme!(.None, &config).map(fn(t): t.preset), .Ok(Preset.Forest))
+            assert_equal(
+                select_theme!(.None, &LeafConfig { theme: .Some("nope") }).map(fn(t): t.preset),
+                .Ok(Preset.OceanDark),
+            )
+
+    it("a wrongly typed setting fails the whole file; lenient ones do not"):
+        fs := MemoryFs::new()
+        $.with(Env=home_env(), FsRead=fs):
+            let (bad, warning) = load_config_text!(
+                "width = \"wide\"\n",
+                "/c/config.toml",
+                &CliOverrides {},
+            )
+            assert_equal(bad, LeafConfig {})
+            assert_equal(warning, .Some("Could not parse config.toml, using defaults"))
+            let (broken, warning2) = load_config_text!(
+                "width = \n",
+                "/c/config.toml",
+                &CliOverrides {},
+            )
+            assert_equal(broken, LeafConfig {})
+            assert(warning2.is_some())
+            let (ok, w3) = load_config_text!(
+                "tab-title-length = \"x\"\nfile-picker-width = 7\nfile-history-length = 99999999999\n",
+                "/c/config.toml",
+                &CliOverrides {},
+            )
+            assert_equal(w3, .None)
+            assert_equal(ok.tab_title_length, .None)
+            assert_equal(ok.file_picker_width, .None)
+            assert_equal(ok.file_history_length, .None)
+
+    it("collects warnings"):
+        fs := MemoryFs::new()
+        $.with(Env=home_env(), FsRead=fs):
+            text := "theme = \"nope\"\nwidth = 10\ntab-title-length = 5\nhyper-link-prefix = \"ab\"\npage-scroll-size = \"lots\"\n"
+            let (config, warning) = load_config_text!(text, "/c/config.toml", &CliOverrides {})
+            assert_equal(config.hyper_link_prefix, .None)
+            assert_equal(config.width, .Some(10usize))
+            assert_equal(
+                warning,
+                .Some(
+                    "page-scroll-size is invalid, using default (20rows); Unknown theme \"nope\" in config, using default; width=10 in config is below minimum (20), will use 20; tab-title-length is invalid, no truncation applied; hyper-link-prefix must be a single non-space character, using \"#\"",
+                ),
+            )
+            let (_, quiet) = load_config_text!(
+                "theme = \"nope\"\nwidth = 10\n",
+                "/c/config.toml",
+                &CliOverrides { width: .Some(80), theme: .Some("ocean") },
+            )
+            assert_equal(quiet, .None)
+        $.with(Env=ScriptedEnv::new({ "LEAF_THEME": "forest", "LEAF_WIDTH": "90" }), FsRead=fs):
+            let (_, env_quiet) = load_config_text!(
+                "theme = \"nope\"\nwidth = 10\n",
+                "/c/config.toml",
+                &CliOverrides {},
+            )
+            assert_equal(env_quiet, .None)
+
+    it("reads specs for picker width and page scroll size"):
+        assert_equal(parse_picker_width_spec(" 50% "), .Some(PickerWidthSpec.Percent(50)))
+        assert_equal(parse_picker_width_spec("80Cells"), .Some(PickerWidthSpec.Cells(80)))
+        assert_equal(parse_picker_width_spec("1cell"), .Some(PickerWidthSpec.Cells(1)))
+        assert_equal(parse_picker_width_spec("0%"), .None)
+        assert_equal(parse_picker_width_spec("101%"), .None)
+        assert_equal(parse_page_scroll_size("15rows"), .Some(PageScrollSize.Rows(15)))
+        assert_equal(parse_page_scroll_size("-3rows"), .Some(PageScrollSize.KeepRows(3)))
+        assert_equal(parse_page_scroll_size("50%"), .Some(PageScrollSize.Percent(50)))
+        assert_equal(parse_page_scroll_size("0rows"), .None)
+        assert_equal(parse_page_scroll_size("+3rows"), .None)
+
+    it("resolves width, line numbers, soft breaks and the link prefix"):
+        $.with(Env=ScriptedEnv::new({})):
+            assert_equal(resolve_width(.Some(30), .Some(100)), .Some(30usize))
+            assert_equal(resolve_width(.None, .Some(10)), .Some(20usize))
+            assert_equal(resolve_width(.None, .None), .None)
+            assert_equal(resolve_code_line_numbers(.None), true)
+            assert_equal(resolve_code_line_numbers(.Some(false)), false)
+            assert_equal(resolve_main_line_numbers(.None), false)
+            assert_equal(resolve_keep_soft_breaks(.None), true)
+        $.with(
+            Env=ScriptedEnv::new(
+                {
+                    "LEAF_WIDTH": "100",
+                    "LEAF_CODE_LINE_NUMBERS": "0",
+                    "LEAF_KEEP_SOFT_BREAKS": "yes",
+                },
+            ),
+        ):
+            assert_equal(resolve_width(.None, .Some(60)), .Some(100usize))
+            assert_equal(resolve_code_line_numbers(.Some(true)), false)
+            assert_equal(resolve_keep_soft_breaks(.Some(false)), false)
+        $.with(Env=ScriptedEnv::new({ "LEAF_WIDTH": "5" })):
+            assert_equal(resolve_width(.None, .Some(60)), .Some(60usize))
+        assert_equal(resolve_hyper_link_prefix(&LeafConfig { hyper_link_prefix: .Some("→") }), "→")
+        assert_equal(resolve_hyper_link_prefix(&LeafConfig { hyper_link_prefix: .Some("") }), "")
+        assert_equal(resolve_hyper_link_prefix(&LeafConfig {}), "#")
+        assert(!is_valid_hyper_link_prefix(" "))
+        assert(is_valid_hyper_link_prefix("e\u{301}"))

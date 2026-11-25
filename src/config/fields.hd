@@ -1,0 +1,121 @@
+## Setting theme colors by their TOML field names (generated from Leaf's theme structs).
+
+use pkg.style.Color
+use pkg.theme.MarkdownTheme
+use pkg.diff.DiffTheme
+
+## The `[ui]` fields: accepted and validated, unused by inline rendering.
+pub fn ui_fields() -> List[string]:
+    [
+        "toc_bg",
+        "toc_border",
+        "content_bg",
+        "scrollbar_hover",
+        "status_bg",
+        "status_separator",
+        "status_brand_fg",
+        "status_brand_bg",
+        "status_filename_fg",
+        "status_filename_bg",
+        "status_watch_fg",
+        "status_watch_bg",
+        "status_reloaded_fg",
+        "status_reloaded_bg",
+        "status_search_fg",
+        "status_search_bg",
+        "status_success_fg",
+        "status_success_bg",
+        "status_warning_fg",
+        "status_error_fg",
+        "status_error_bg",
+        "status_shortcut_fg",
+        "status_percent_fg",
+        "status_dot_fg",
+        "toc_hover_fg",
+        "toc_header_fg",
+        "toc_active_bg",
+        "toc_inactive_bg",
+        "toc_accent",
+        "toc_index_inactive",
+        "toc_primary_active",
+        "toc_primary_inactive",
+        "toc_secondary_inactive",
+        "toc_secondary_text_active",
+        "toc_secondary_text_inactive",
+    ]
+
+## Set the `markdown` color `field`; false when no such field exists.
+pub fn set_markdown_color(theme: &mut MarkdownTheme, field: string, color: Color) -> bool:
+    match field:
+        "search_highlight_bg" => theme.search_highlight_bg = color
+        "search_match_bg" => theme.search_match_bg = color
+        "code_gutter" => theme.code_gutter = color
+        "blockquote_marker" => theme.blockquote_marker = color
+        "list_level_1" => theme.list_level_1 = color
+        "list_level_2" => theme.list_level_2 = color
+        "list_level_3" => theme.list_level_3 = color
+        "ordered_list" => theme.ordered_list = color
+        "table_border" => theme.table_border = color
+        "table_separator" => theme.table_separator = color
+        "table_header" => theme.table_header = color
+        "table_cell" => theme.table_cell = color
+        "heading_1" => theme.heading_1 = color
+        "heading_2" => theme.heading_2 = color
+        "heading_3" => theme.heading_3 = color
+        "heading_4" => theme.heading_4 = color
+        "heading_other" => theme.heading_other = color
+        "heading_underline" => theme.heading_underline = color
+        "code_frame" => theme.code_frame = color
+        "code_label" => theme.code_label = color
+        "inline_code_fg" => theme.inline_code_fg = color
+        "inline_code_bg" => theme.inline_code_bg = color
+        "rule" => theme.rule = color
+        "link_icon" => theme.link_icon = color
+        "link_text" => theme.link_text = color
+        "link_hover" => theme.link_hover = color
+        "blockquote_text" => theme.blockquote_text = color
+        "text" => theme.text = color
+        "strong_text" => theme.strong_text = color
+        "latex_inline_fg" => theme.latex_inline_fg = color
+        "latex_inline_bg" => theme.latex_inline_bg = color
+        "latex_block_fg" => theme.latex_block_fg = color
+        "mermaid_keyword" => theme.mermaid_keyword = color
+        "mermaid_arrow" => theme.mermaid_arrow = color
+        "mermaid_label" => theme.mermaid_label = color
+        "mermaid_block_fg" => theme.mermaid_block_fg = color
+        "mark_fg" => theme.mark_fg = color
+        "mark_bg" => theme.mark_bg = color
+        "task_checked" => theme.task_checked = color
+        "task_unchecked" => theme.task_unchecked = color
+        "alert_note" => theme.alert_note = color
+        "alert_tip" => theme.alert_tip = color
+        "alert_important" => theme.alert_important = color
+        "alert_warning" => theme.alert_warning = color
+        "alert_caution" => theme.alert_caution = color
+        "footnote_ref" => theme.footnote_ref = color
+        "footnote_text" => theme.footnote_text = color
+        _ => return false
+    true
+
+## Set the `diff` color `field`; false when no such field exists.
+pub fn set_diff_color(theme: &mut DiffTheme, field: string, color: Color) -> bool:
+    match field:
+        "add_fg" => theme.add_fg = color
+        "add_bg" => theme.add_bg = color
+        "del_fg" => theme.del_fg = color
+        "del_bg" => theme.del_bg = color
+        "context_fg" => theme.context_fg = color
+        "hunk_header_fg" => theme.hunk_header_fg = color
+        "filename_fg" => theme.filename_fg = color
+        "frame_fg" => theme.frame_fg = color
+        "tree_active" => theme.tree_active = color
+        "intra_add" => theme.intra_add = color
+        "intra_del" => theme.intra_del = color
+        "meta_note_fg" => theme.meta_note_fg = color
+        "meta_note_bg" => theme.meta_note_bg = color
+        "meta_note_sigil_fg" => theme.meta_note_sigil_fg = color
+        "file_separator_fg" => theme.file_separator_fg = color
+        "tree_tag_change" => theme.tree_tag_change = color
+        "tree_tag_renamed" => theme.tree_tag_renamed = color
+        _ => return false
+    true
