@@ -1,10 +1,473 @@
-use super.common.{LexState, Tok, tok}
+## Diff, SQL and Markdown, after the Sublime syntaxes syntect ships.
+
+use super.common.{
+    Cur,
+    LexState,
+    Tok,
+    in_list,
+    is_digit,
+    is_ident,
+    is_ident_start,
+    is_space,
+    tok,
+    under,
+}
+
+# ---- Diff ----
 
 pub fn lex_diff(st: &mut LexState, line: string, out: &mut List[Tok]) -> void:
+    _ := st
+    if line.starts_with("---"):
+        tok(out, "---", ["meta.diff.header.from-file", "punctuation.definition.from-file.diff"])
+        tok(out, line.slice(3, line.len()), ["meta.diff.header.from-file"])
+        return
+    if line.starts_with("+++"):
+        tok(out, "+++", ["meta.diff.header.to-file", "punctuation.definition.to-file.diff"])
+        tok(out, line.slice(3, line.len()), ["meta.diff.header.to-file"])
+        return
+    if line.starts_with("@@"):
+        rest := line.slice(2, line.len())
+        match rest.find("@@"):
+            .Some(end) =>
+                tok(out, "@@", ["meta.diff.range.unified", "punctuation.definition.range.diff"])
+                tok(
+                    out,
+                    rest.slice(0, end),
+                    ["meta.diff.range.unified", "meta.toc-list.line-number.diff"],
+                )
+                tok(out, "@@", ["meta.diff.range.unified", "punctuation.definition.range.diff"])
+                tok(
+                    out,
+                    rest.slice(end + 2, rest.len()),
+                    ["meta.diff.range.unified", "entity.name.section.diff"],
+                )
+            .None => tok(out, line, ["meta.diff.range.unified"])
+        return
+    if line.starts_with("-"):
+        tok(out, "-", ["markup.deleted.diff", "punctuation.definition.deleted.diff"])
+        tok(out, line.slice(1, line.len()), ["markup.deleted.diff"])
+        return
+    if line.starts_with("+"):
+        tok(out, "+", ["markup.inserted.diff", "punctuation.definition.inserted.diff"])
+        tok(out, line.slice(1, line.len()), ["markup.inserted.diff"])
+        return
+    if line.starts_with("!"):
+        tok(out, "!", ["markup.changed.diff", "punctuation.definition.changed.diff"])
+        tok(out, line.slice(1, line.len()), ["markup.changed.diff"])
+        return
     tok(out, line, [])
+
+# ---- SQL ----
+
+DML := [
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "AND",
+    "OR",
+    "JOIN",
+    "INNER",
+    "LEFT",
+    "RIGHT",
+    "OUTER",
+    "FULL",
+    "CROSS",
+    "LIMIT",
+    "OFFSET",
+    "UPDATE",
+    "SET",
+    "DELETE",
+    "HAVING",
+    "UNION",
+    "ALL",
+    "DISTINCT",
+    "INTO",
+    "INSERT",
+    "GROUP",
+    "ORDER",
+    "BY",
+    "CASE",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "IN",
+    "IS",
+    "LIKE",
+    "BETWEEN",
+    "EXISTS",
+    "WITH",
+]
+DDL2 := [
+    "ON",
+    "NOT",
+    "NULL",
+    "DEFAULT",
+    "UNIQUE",
+    "REFERENCES",
+    "CHECK",
+    "CONSTRAINT",
+    "FOREIGN",
+    "INDEX",
+    "CASCADE",
+]
+TYPES := [
+    "INTEGER",
+    "INT",
+    "TEXT",
+    "VARCHAR",
+    "CHAR",
+    "BOOLEAN",
+    "BOOL",
+    "REAL",
+    "FLOAT",
+    "DOUBLE",
+    "DECIMAL",
+    "NUMERIC",
+    "DATE",
+    "TIME",
+    "TIMESTAMP",
+    "DATETIME",
+    "BLOB",
+    "BIGINT",
+    "SMALLINT",
+    "SERIAL",
+    "UUID",
+    "JSON",
+    "JSONB",
+]
+AGGREGATES := ["COUNT", "SUM", "AVG", "MIN", "MAX"]
+
+fn sql_word_scope(upper: string, next: string) -> (string, usize):
+    # (scope, how many words it takes, 1 or 2)
+    two := upper + " " + next
+    if (
+        two == "GROUP BY"
+        || two == "ORDER BY"
+        || two == "INSERT INTO"
+        || two == "LEFT JOIN"
+        || two == "RIGHT JOIN"
+        || two == "INNER JOIN"
+        || two == "UNION ALL"
+    ):
+        return ("keyword.other.DML.sql", 2)
+    if two == "PRIMARY KEY" || two == "FOREIGN KEY":
+        return ("storage.modifier.sql", 2)
+    if two == "NOT NULL":
+        return ("keyword.other.DDL.create.II.sql", 2)
+    if upper == "VALUES":
+        return ("keyword.other.DML.II.sql", 1)
+    if upper == "AS":
+        return ("keyword.other.alias.sql", 1)
+    if upper == "ASC" || upper == "DESC":
+        return ("keyword.other.order.sql", 1)
+    if upper == "CREATE" || upper == "DROP" || upper == "ALTER":
+        return ("keyword.other.create.sql", 1)
+    if upper == "TABLE" || upper == "VIEW" || upper == "DATABASE":
+        return ("keyword.other.sql", 1)
+    if upper == "TRUE" || upper == "FALSE":
+        return ("constant.boolean.sql", 1)
+    if in_list(upper, &DML):
+        return ("keyword.other.DML.sql", 1)
+    if in_list(upper, &DDL2):
+        return ("keyword.other.DDL.create.II.sql", 1)
+    if in_list(upper, &TYPES):
+        return ("storage.type.sql", 1)
+    if in_list(upper, &AGGREGATES):
+        return ("support.function.aggregate.sql", 1)
+    ("", 1)
 
 pub fn lex_sql(st: &mut LexState, line: string, out: &mut List[Tok]) -> void:
-    tok(out, line, [])
+    let mut cur = Cur::new(line)
+    let create = false
+    let name_next = false
+    if st.mode == "comment":
+        s := cur.pos
+        while !cur.done() && !cur.starts("*/"):
+            cur.pos += 1
+        tok(out, cur.text(s, cur.pos), ["comment.block.sql"])
+        if cur.done():
+            return
+        tok(out, cur.take(2), ["comment.block.sql", "punctuation.definition.comment.sql"])
+        st.mode = ""
+    while !cur.done():
+        c := cur.peek()
+        let ctx: List[string] = if create: ["meta.create.sql"] else: []
+        if cur.starts("--"):
+            tok(
+                out,
+                cur.take(2),
+                ["comment.line.double-dash.sql", "punctuation.definition.comment.sql"],
+            )
+            tok(out, cur.take_rest(), ["comment.line.double-dash.sql"])
+            break
+        if cur.starts("/*"):
+            tok(out, cur.take(2), ["comment.block.sql", "punctuation.definition.comment.sql"])
+            s := cur.pos
+            while !cur.done() && !cur.starts("*/"):
+                cur.pos += 1
+            tok(out, cur.text(s, cur.pos), ["comment.block.sql"])
+            if cur.done():
+                st.mode = "comment"
+                return
+            tok(out, cur.take(2), ["comment.block.sql", "punctuation.definition.comment.sql"])
+            continue
+        if c == '\'' || c == '"' || c == '`':
+            kind := if c == '\'':
+                "string.quoted.single.sql"
+            else if c == '"':
+                "string.quoted.double.sql"
+            else:
+                "string.quoted.other.backtick.sql"
+            tok(out, cur.take(1), [kind, "punctuation.definition.string.begin.sql"])
+            s := cur.pos
+            while !cur.done() && cur.peek() != c:
+                cur.pos += 1
+            tok(out, cur.text(s, cur.pos), [kind])
+            tok(out, cur.take(1), [kind, "punctuation.definition.string.end.sql"])
+            continue
+        if is_digit(c):
+            s := cur.pos
+            while is_digit(cur.peek()):
+                cur.pos += 1
+            tok(out, cur.text(s, cur.pos), ["constant.numeric.sql"])
+            continue
+        if is_ident_start(c):
+            s := cur.pos
+            word := cur.ident()
+            # `table.column`
+            if cur.peek() == '.' && is_ident_start(cur.peek(1)):
+                tok(out, word, ["constant.other.database-name.sql"])
+                tok(out, cur.take(1), [])
+                tok(out, cur.ident(), ["constant.other.table-name.sql"])
+                continue
+            if name_next:
+                tok(out, word, under(&ctx, ["entity.name.function.sql"]))
+                name_next = false
+                create = false
+                continue
+            upper := word.upper()
+            # look at the next word for two-word keywords
+            sp_end := cur.pos
+            let j = sp_end
+            while j < cur.chars.len() && is_space(cur.chars[j]):
+                j += 1
+            let k = j
+            while k < cur.chars.len() && is_ident(cur.chars[k]):
+                k += 1
+            next := cur.text(j, k).upper()
+            let (scope, words) = sql_word_scope(upper, next)
+            if words == 2:
+                cur.pos = k
+            text := cur.text(s, cur.pos)
+            if scope == "keyword.other.create.sql":
+                create = true
+                tok(out, text, ["meta.create.sql", scope])
+                continue
+            if create && scope == "keyword.other.sql":
+                tok(out, text, ["meta.create.sql", scope])
+                name_next = true
+                continue
+            if scope == "":
+                tok(out, text, ctx)
+            else:
+                tok(out, text, under(&ctx, [scope]))
+            continue
+        if c == '=' || c == '<' || c == '>' || c == '!':
+            s := cur.pos
+            while cur.peek() == '=' || cur.peek() == '<' || cur.peek() == '>' || cur.peek() == '!':
+                cur.pos += 1
+            tok(out, cur.text(s, cur.pos), ["keyword.operator.comparison.sql"])
+            continue
+        if c == '*':
+            tok(out, cur.take(1), ["keyword.operator.star.sql"])
+            continue
+        if c == '+' || c == '-' || c == '/' || c == '%':
+            tok(out, cur.take(1), ["keyword.operator.math.sql"])
+            continue
+        tok(out, cur.take(1), ctx)
+
+# ---- Markdown ----
+
+## Inline Markdown: emphasis, code, links.
+fn md_inline(cur: &mut Cur, ctx: &List[string], out: &mut List[Tok]) -> void:
+    let start = cur.pos
+    while !cur.done():
+        c := cur.peek()
+        if c == '`':
+            let n = 0
+            while cur.peek(n) == '`':
+                n += 1
+            ticks := "`".repeat(n)
+            # find the closing run
+            let j = cur.pos + n
+            let found = false
+            while j < cur.chars.len():
+                if cur.chars[j] == '`':
+                    let m = 0
+                    while j + m < cur.chars.len() && cur.chars[j + m] == '`':
+                        m += 1
+                    if m == n:
+                        found = true
+                        break
+                    j += m
+                    continue
+                j += 1
+            if !found:
+                cur.pos += n
+                continue
+            tok(out, cur.text(start, cur.pos), *ctx)
+            raw := under(ctx, ["markup.raw.inline.markdown"])
+            tok(out, cur.take(n), under(&raw, ["punctuation.definition.raw.begin.markdown"]))
+            tok(out, cur.take(j - cur.pos), raw)
+            tok(out, cur.take(n), under(&raw, ["punctuation.definition.raw.end.markdown"]))
+            _ := ticks
+            start = cur.pos
+            continue
+        if (c == '*' || c == '_') && !is_space(cur.peek(1)) && cur.peek(1) != '\u{0}':
+            double := cur.peek(1) == c
+            marker := if double: c.to_string().repeat(2) else: c.to_string()
+            # closing marker on this line
+            rest := cur.text(cur.pos + marker.len(), cur.chars.len())
+            match rest.find(marker):
+                .Some(rel) if rel > 0 =>
+                    tok(out, cur.text(start, cur.pos), *ctx)
+                    kind := if double: "markup.bold.markdown" else: "markup.italic.markdown"
+                    punct := if double:
+                        "punctuation.definition.bold"
+                    else:
+                        "punctuation.definition.italic"
+                    inner := under(ctx, [kind])
+                    tok(out, cur.take(marker.len()), under(&inner, ["$punct.begin.markdown"]))
+                    body_chars := rest.slice(0, rel).chars().count()
+                    tok(out, cur.take(body_chars), inner)
+                    tok(out, cur.take(marker.len()), under(&inner, ["$punct.end.markdown"]))
+                    start = cur.pos
+                    continue
+                _ => pass
+        if c == '[':
+            # [text](url)
+            let j = cur.pos + 1
+            while j < cur.chars.len() && cur.chars[j] != ']':
+                j += 1
+            if j + 1 < cur.chars.len() && cur.chars[j + 1] == '(':
+                let k = j + 2
+                while k < cur.chars.len() && cur.chars[k] != ')':
+                    k += 1
+                if k < cur.chars.len():
+                    tok(out, cur.text(start, cur.pos), *ctx)
+                    link := under(ctx, ["meta.link.inline.markdown"])
+                    tok(
+                        out,
+                        cur.take(1),
+                        under(&link, ["punctuation.definition.link.begin.markdown"]),
+                    )
+                    tok(
+                        out,
+                        cur.take(j - cur.pos),
+                        under(ctx, ["meta.link.inline.description.markdown"]),
+                    )
+                    tok(
+                        out,
+                        cur.take(1),
+                        under(&link, ["punctuation.definition.link.end.markdown"]),
+                    )
+                    tok(
+                        out,
+                        cur.take(1),
+                        under(&link, ["punctuation.definition.metadata.begin.markdown"]),
+                    )
+                    tok(
+                        out,
+                        cur.take(k - cur.pos),
+                        under(&link, ["markup.underline.link.markdown"]),
+                    )
+                    tok(
+                        out,
+                        cur.take(1),
+                        under(&link, ["punctuation.definition.metadata.end.markdown"]),
+                    )
+                    start = cur.pos
+                    continue
+        cur.pos += 1
+    tok(out, cur.text(start, cur.pos), *ctx)
 
 pub fn lex_markdown(st: &mut LexState, line: string, out: &mut List[Tok]) -> void:
-    tok(out, line, [])
+    let mut cur = Cur::new(line)
+    # fenced code inside the Markdown
+    if st.mode == "fence":
+        if line.trim_start().starts_with(st.arg):
+            tok(
+                out,
+                line,
+                [
+                    "meta.code-fence.definition.end.text.markdown-gfm",
+                    "punctuation.definition.raw.code-fence.end.markdown",
+                ],
+            )
+            st.mode = ""
+            return
+        tok(out, line, ["markup.raw.code-fence.markdown-gfm"])
+        return
+    indent := cur.spaces()
+    trimmed := cur.rest()
+    if (
+        (trimmed.starts_with("```") || trimmed.starts_with("~~~"))
+        && !trimmed.slice(3, trimmed.len()).contains("`")
+    ):
+        fence := trimmed.slice(0, 3)
+        tok(out, indent, [])
+        tok(
+            out,
+            fence,
+            [
+                "meta.code-fence.definition.begin.text.markdown-gfm",
+                "punctuation.definition.raw.code-fence.begin.markdown",
+            ],
+        )
+        tok(
+            out,
+            trimmed.slice(3, trimmed.len()),
+            [
+                "meta.code-fence.definition.begin.text.markdown-gfm",
+                "constant.other.language-name.markdown",
+            ],
+        )
+        st.mode = "fence"
+        st.arg = fence
+        return
+    if indent.is_empty() && trimmed.starts_with("#"):
+        let n = 0
+        while cur.peek(n) == '#':
+            n += 1
+        if n <= 6 && (is_space(cur.peek(n)) || cur.peek(n) == '\u{0}'):
+            heading := ["meta.block-level.markdown", "markup.heading.$n.markdown"]
+            tok(
+                out,
+                cur.take(n),
+                under(&heading, ["punctuation.definition.heading.begin.markdown"]),
+            )
+            tok(out, cur.spaces(), heading)
+            tok(out, cur.take_rest(), under(&heading, ["entity.name.section.markdown"]))
+            return
+    if trimmed.starts_with(">"):
+        tok(out, indent, [])
+        quote := ["meta.block-level.markdown", "markup.quote.markdown"]
+        tok(out, cur.take(1), under(&quote, ["punctuation.definition.blockquote.markdown"]))
+        md_inline(&mut cur, &quote, out)
+        return
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ "):
+        tok(out, indent, [])
+        tok(
+            out,
+            cur.take(1),
+            ["markup.list.unnumbered.bullet.markdown", "punctuation.definition.list_item.markdown"],
+        )
+        md_inline(
+            &mut cur,
+            &["markup.list.unnumbered.markdown", "meta.paragraph.list.markdown"],
+            out,
+        )
+        return
+    tok(out, indent, ["meta.paragraph.markdown"])
+    md_inline(&mut cur, &["meta.paragraph.markdown"], out)
