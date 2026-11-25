@@ -1,0 +1,804 @@
+## Flowcharts as text. A simplified stand-in for mmdflux's layered layout:
+## a top-down or bottom-up chain of nodes renders exactly as mmdflux does
+## (labels no wider than the nodes); left-right chains and other acyclic
+## graphs get a simpler layout. Subgraphs, `&`, self-loops and cycles render
+## as `.None`.
+
+use std.cmp.max
+use pkg.width.display_width
+use pkg.mermaid.canvas.{Canvas, Stroke}
+
+@derive(Eq, Debug)
+pub enum Shape:
+    Rect
+    Round
+    Diamond
+    Sub
+    Cylinder
+
+@derive(Eq, Debug)
+pub struct Node:
+    pub id: string
+    pub lines: List[string]
+    pub shape: Shape
+
+@derive(Eq, Debug)
+pub struct Edge:
+    pub from: usize
+    pub to: usize
+    pub label: string
+    pub stroke: Stroke
+    ## The character at the target end, or `.None` for an open link.
+    pub head: char?
+    ## True for `<-->`: an arrow at the source end too.
+    pub both: bool
+
+@derive(Eq, Debug)
+pub struct Graph:
+    pub direction: string
+    pub nodes: List[Node]
+    pub edges: List[Edge]
+
+# ---- parsing ----
+
+fn is_id_char(c: char) -> bool:
+    cp := c.to_u32()
+    (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || c == '_'
+
+fn is_link_char(c: char) -> bool:
+    c == '-' || c == '.' || c == '='
+
+fn label_lines(raw: string) -> List[string]:
+    let text = raw.trim()
+    if text.len() >= 2 && text.starts_with("\"") && text.ends_with("\""):
+        text = text.slice(1, text.len() - 1)
+    let mut lines: List[string] = []
+    for part in (
+        text.replace("<br/>", "\n")
+            .replace("<br>", "\n")
+            .replace("<br />", "\n")
+            .split("\n")
+    ):
+        lines.push(part.trim())
+    lines
+
+struct Parser:
+    nodes: List[Node]
+    edges: List[Edge]
+
+impl Parser:
+    fn find(&self, id: string) -> usize?:
+        for (i, n) in self.nodes.iter().enumerate():
+            if n.id == id:
+                return .Some(i)
+        .None
+
+    fn node(&mut self, id: string, shape: (Shape, string)?) -> usize:
+        idx := match self.find(id):
+            .Some(i) => i
+            .None =>
+                self.nodes.push(Node { id: id, lines: [id], shape: .Rect })
+                self.nodes.len() - 1
+        match shape:
+            .Some((s, label)) =>
+                self.nodes[idx].shape = s
+                self.nodes[idx].lines = label_lines(label)
+            .None => pass
+        idx
+
+## Shapes: opener, closer, shape. Longer openers first.
+fn shapes() -> List[(string, string, Shape)]:
+    [
+        ("[[", "]]", Shape.Sub),
+        ("[(", ")]", Shape.Cylinder),
+        ("((", "))", Shape.Round),
+        ("{{", "}}", Shape.Diamond),
+        ("[/", "/]", Shape.Rect),
+        ("[\\", "\\]", Shape.Rect),
+        ("[", "]", Shape.Rect),
+        ("(", ")", Shape.Round),
+        ("{", "}", Shape.Diamond),
+        (">", "]", Shape.Rect),
+    ]
+
+fn rest_from(chars: &List[char], at: usize) -> string:
+    chars.slice(at, chars.len()).iter().collect()
+
+fn starts(chars: &List[char], at: usize, text: string) -> bool:
+    let i = at
+    for c in text.chars():
+        if i >= chars.len() || chars[i] != c:
+            return false
+        i += 1
+    true
+
+fn find_from(chars: &List[char], at: usize, text: string) -> usize?:
+    let i = at
+    while i < chars.len():
+        if starts(chars, i, text):
+            return .Some(i)
+        i += 1
+    .None
+
+fn skip_spaces(chars: &List[char], at: usize) -> usize:
+    let i = at
+    while i < chars.len() && chars[i].is_whitespace():
+        i += 1
+    i
+
+## A node reference at `at`: its id, optional shape, and the next position.
+fn parse_node(chars: &List[char], at: usize) -> (string, (Shape, string)?, usize)?:
+    let i = at
+    while i < chars.len() && is_id_char(chars[i]):
+        i += 1
+    if i == at:
+        return .None
+    let id: string = chars.slice(at, i).iter().collect()
+    for (open, close, shape) in shapes():
+        if starts(chars, i, open):
+            start := i + open.chars().count()
+            end := match find_from(chars, start, close):
+                .Some(found) => found
+                .None => return .None
+            let label: string = chars.slice(start, end).iter().collect()
+            return .Some((id, .Some((shape, label)), end + close.chars().count()))
+    .Some((id, .None, i))
+
+struct Link:
+    stroke: Stroke
+    head: char?
+    both: bool
+    label: string
+    next: usize
+
+fn head_of(c: char) -> char?:
+    match c:
+        '>' => .Some('▼')
+        'o' => .Some('○')
+        'x' => .Some('x')
+        _ => .None
+
+## The run of `-`, `.` and `=` at `at`, with an optional head after it.
+fn link_run(chars: &List[char], at: usize) -> (usize, char?)?:
+    let i = at
+    while i < chars.len() && is_link_char(chars[i]):
+        i += 1
+    if i - at < 2:
+        return .None
+    if i < chars.len():
+        c := chars[i]
+        if c == '>':
+            return .Some((i + 1, .Some('▼')))
+        if (
+            (c == 'o' || c == 'x')
+            && (i + 1 >= chars.len() || chars[i + 1].is_whitespace() || chars[i + 1] == '|')
+        ):
+            return .Some((i + 1, head_of(c)))
+    .Some((i, .None))
+
+fn parse_link(chars: &List[char], at: usize) -> Link?:
+    let i = at
+    both := i < chars.len() && chars[i] == '<'
+    if both:
+        i += 1
+    let .Some((after, head)) = link_run(chars, i) else:
+        return .None
+    let run: string = chars.slice(i, after).iter().collect()
+    stroke := if run.contains("."):
+        Stroke.Dotted
+    else if run.starts_with("="):
+        Stroke.Thick
+    else:
+        Stroke.Solid
+    let label = ""
+    let next = after
+    let final_head = head
+    if (
+        head.is_none()
+        && after < chars.len()
+        && chars[after] == ' '
+        && (run == "--" || run == "-." || run == "==")
+    ):
+        # `-- text -->`: the label runs to the next link run that has a head
+        let j = after
+        let found = false
+        while j < chars.len():
+            if is_link_char(chars[j]):
+                match link_run(chars, j):
+                    .Some((end, h)) =>
+                        if h.is_some():
+                            label = chars.slice(after, j).iter().collect::[string]().trim()
+                            next = end
+                            final_head = h
+                            found = true
+                            break
+                    .None => pass
+            j += 1
+        if !found:
+            return .None
+    let k = skip_spaces(chars, next)
+    if k < chars.len() && chars[k] == '|':
+        close := match find_from(chars, k + 1, "|"):
+            .Some(found) => found
+            .None => return .None
+        label = chars.slice(k + 1, close).iter().collect::[string]().trim()
+        next = close + 1
+    .Some(Link { stroke: stroke, head: final_head, both: both, label: label, next: next })
+
+fn parse_statement(parser: &mut Parser, statement: string) -> bool:
+    if statement.contains("&"):
+        return false
+    let chars: List[char] = statement.chars().collect()
+    let .Some((id, shape, after)) = parse_node(&chars, 0) else:
+        return false
+    let prev = parser.node(id, shape)
+    let i = skip_spaces(&chars, after)
+    while i < chars.len():
+        let .Some(link) = parse_link(&chars, i) else:
+            return false
+        j := skip_spaces(&chars, link.next)
+        let .Some((next_id, next_shape, next_after)) = parse_node(&chars, j) else:
+            return false
+        target := parser.node(next_id, next_shape)
+        parser.edges.push(
+            Edge {
+                from: prev,
+                to: target,
+                label: link.label,
+                stroke: link.stroke,
+                head: link.head,
+                both: link.both,
+            },
+        )
+        prev = target
+        i = skip_spaces(&chars, next_after)
+    true
+
+fn skipped_statement(s: string) -> bool:
+    for keyword in [
+        "style ",
+        "classDef ",
+        "class ",
+        "linkStyle ",
+        "click ",
+        "direction ",
+        "accTitle",
+        "accDescr",
+    ]:
+        if s.starts_with(keyword):
+            return true
+    false
+
+## Parse a flowchart, or `.None` when it is not one this renderer supports.
+pub fn parse(source: string) -> Graph?:
+    let mut statements: List[string] = []
+    let direction = ""
+    let header_seen = false
+    for raw in source.lines():
+        line := raw.trim()
+        if line == "" || line.starts_with("%%"):
+            continue
+        let body = line
+        if !header_seen:
+            words := line.replace(";", " ").split_whitespace()
+            if words.is_empty() || (words[0] != "graph" && words[0] != "flowchart"):
+                return .None
+            header_seen = true
+            direction = if words.len() > 1: words[1] else: "TD"
+            semi := match line.find(";"):
+                .Some(found) => found
+                .None => continue
+            body = line.slice(semi + 1, line.len())
+        for part in body.split(";"):
+            s := part.trim()
+            if s != "":
+                statements.push(s)
+    if !header_seen:
+        return .None
+    if (
+        direction != "TD"
+        && direction != "TB"
+        && direction != "BT"
+        && direction != "LR"
+        && direction != "RL"
+    ):
+        return .None
+    let mut parser = Parser { nodes: [], edges: [] }
+    for s in statements:
+        if s.starts_with("%%") || skipped_statement(s):
+            continue
+        if s == "end" || s.starts_with("subgraph"):
+            return .None
+        if !parse_statement(&mut parser, s):
+            return .None
+    if parser.nodes.is_empty():
+        return .None
+    .Some(Graph { direction: direction, nodes: parser.nodes, edges: parser.edges })
+
+# ---- shared drawing ----
+
+fn node_width(node: &Node) -> usize:
+    let w = 0
+    for line in node.lines:
+        w = max(w, display_width(line))
+    w + 4
+
+fn node_height(node: &Node) -> usize:
+    node.lines.len() + 2
+
+fn draw_node(canvas: &mut Canvas, x: usize, y: usize, node: &Node) -> void:
+    w := node_width(node)
+    h := node_height(node)
+    let (tl, tr, bl, br) = match node.shape:
+        .Round => ('╭', '╮', '╰', '╯')
+        _ => ('┌', '┐', '└', '┘')
+    let (ls, rs) = match node.shape:
+        .Diamond => ('<', '>')
+        .Sub => ('║', '║')
+        .Cylinder => ('(', ')')
+        _ => ('│', '│')
+    canvas.set(x, y, tl)
+    canvas.set(x + w - 1, y, tr)
+    canvas.set(x, y + h - 1, bl)
+    canvas.set(x + w - 1, y + h - 1, br)
+    for i in 1..(w - 1):
+        canvas.set(x + i, y, '─')
+        canvas.set(x + i, y + h - 1, '─')
+    for (row, line) in node.lines.iter().enumerate():
+        yy := y + 1 + row
+        canvas.set(x, yy, ls)
+        canvas.set(x + w - 1, yy, rs)
+        for i in 1..(w - 1):
+            canvas.set(x + i, yy, ' ')
+        inner := w - 4
+        lw := display_width(line)
+        canvas.write_str(x + 2 + (inner - lw) / 2, yy, line)
+    for yy in y..(y + h):
+        for xx in x..(x + w):
+            canvas.mark_node(xx, yy)
+
+fn stem_char(stroke: Stroke) -> char:
+    match stroke:
+        .Solid => '│'
+        .Dotted => '┆'
+        .Thick => '┃'
+
+fn line_char(stroke: Stroke) -> char:
+    match stroke:
+        .Solid => '─'
+        .Dotted => '┄'
+        .Thick => '━'
+
+fn up_head(head: char) -> char:
+    if head == '▼': '▲' else: head
+
+## The rows of a straight vertical edge, top to bottom, for a top-down edge.
+## `.None` marks the label row.
+## A taller source node (a multi-line label) adds one stem row per extra line.
+fn vertical_rows(edge: &Edge, source_lines: usize) -> List[char?]:
+    s := stem_char(edge.stroke)
+    end := edge.head.unwrap_or(s)
+    first := if edge.both: '▲' else: s
+    let mut rows: List[char?] = [.Some(first)]
+    if edge.label != "":
+        rows.extend([.None, .Some(s), .Some(s)])
+    rows.push(.Some(s))
+    for _ in 1..max(source_lines, 1):
+        rows.push(.Some(s))
+    rows.push(.Some(end))
+    rows
+
+# ---- chains ----
+
+fn chain_order(graph: &Graph) -> List[usize]?:
+    n := graph.nodes.len()
+    if graph.edges.len() + 1 != n:
+        return .None
+    let mut next: List[usize?] = [for _ in graph.nodes => .None]
+    let mut indeg: List[usize] = [for _ in graph.nodes => 0]
+    for e in graph.edges:
+        if e.from == e.to || next[e.from].is_some():
+            return .None
+        next[e.from] = .Some(e.to)
+        indeg[e.to] += 1
+    let .Some(start) = indeg.index_of(0) else:
+        return .None
+    let mut order: List[usize] = [start]
+    let current = start
+    while true:
+        let .Some(nx) = next[current] else:
+            break
+        if indeg[nx] != 1 || order.contains(&nx):
+            return .None
+        order.push(nx)
+        current = nx
+    if order.len() == n: .Some(order) else: .None
+
+fn edge_between(graph: &Graph, a: usize, b: usize) -> Edge:
+    for e in graph.edges:
+        if e.from == a && e.to == b:
+            return e
+    graph.edges[0]
+
+fn vertical_chain(graph: &Graph, order: List[usize], bottom_up: bool) -> string:
+    let c = 0
+    for idx in order:
+        c = max(c, node_width(&graph.nodes[idx]) / 2)
+    for e in graph.edges:
+        c = max(c, display_width(e.label) / 2)
+    let height = 0
+    for (k, idx) in order.iter().enumerate():
+        height += node_height(&graph.nodes[idx])
+        if k + 1 < order.len():
+            height += vertical_rows(
+                &edge_between(graph, idx, order[k + 1]),
+                graph.nodes[idx].lines.len(),
+            )
+                .len()
+    let mut canvas = Canvas::new(2 * c + 64, height)
+    let mut drawn: List[usize] = order
+    if bottom_up:
+        drawn.reverse()
+    let y = 0
+    for (k, idx) in drawn.iter().enumerate():
+        node := graph.nodes[idx]
+        draw_node(&mut canvas, c - node_width(&node) / 2, y, &node)
+        y += node_height(&node)
+        if k + 1 < drawn.len():
+            edge := if bottom_up:
+                edge_between(graph, drawn[k + 1], idx)
+            else:
+                edge_between(graph, idx, drawn[k + 1])
+            let mut rows = vertical_rows(&edge, graph.nodes[edge.from].lines.len())
+            if bottom_up:
+                rows.reverse()
+                rows = rows.map(fn(r):
+                    r.map(fn(ch): flip_char(ch))
+                )
+            for row in rows:
+                match row:
+                    .Some(ch) => canvas.set(c, y, ch)
+                    .None =>
+                        lw := display_width(edge.label)
+                        canvas.write_str(if c > lw / 2: c - lw / 2 else: 0, y, edge.label)
+                y += 1
+    canvas.render()
+
+fn horizontal_chain(graph: &Graph, order: List[usize], right_to_left: bool) -> string:
+    let tallest = 3
+    for idx in order:
+        tallest = max(tallest, node_height(&graph.nodes[idx]))
+    mid := tallest / 2
+    let mut drawn: List[usize] = order
+    if right_to_left:
+        drawn.reverse()
+    let total = 0
+    for idx in drawn:
+        total += node_width(&graph.nodes[idx]) + 8
+    for e in graph.edges:
+        total += display_width(e.label) + 8
+    let mut canvas = Canvas::new(total, tallest)
+    let x = 0
+    for (k, idx) in drawn.iter().enumerate():
+        node := graph.nodes[idx]
+        w := node_width(&node)
+        draw_node(&mut canvas, x, (tallest - node_height(&node)) / 2, &node)
+        x += w
+        if k + 1 < drawn.len():
+            edge := if right_to_left:
+                edge_between(graph, drawn[k + 1], idx)
+            else:
+                edge_between(graph, idx, drawn[k + 1])
+            lw := display_width(edge.label)
+            a := node_width(&graph.nodes[idx]) - 4
+            b := node_width(&graph.nodes[drawn[k + 1]]) - 4
+            gap := if lw > 0: lw + 6 else if a + b > 4: 5 else: 4
+            line := line_char(edge.stroke)
+            for i in 0..gap:
+                canvas.set(x + i, mid, line)
+            match edge.head:
+                .Some(h) =>
+                    let arrow = h
+                    if h == '▼':
+                        arrow = if right_to_left: '◄' else: '►'
+                    canvas.set(if right_to_left: x else: x + gap - 1, mid, arrow)
+                .None => pass
+            if edge.both:
+                canvas.set(
+                    if right_to_left: x + gap - 1 else: x,
+                    mid,
+                    if right_to_left: '►' else: '◄'
+                )
+            if lw > 0:
+                canvas.write_str(if right_to_left: x + gap - 3 - lw else: x + 2, mid, edge.label)
+            x += gap
+    canvas.render()
+
+# ---- general layered layout (top-down) ----
+
+fn ranks_of(graph: &Graph) -> List[usize]?:
+    n := graph.nodes.len()
+    let mut indeg: List[usize] = [for _ in graph.nodes => 0]
+    for e in graph.edges:
+        if e.from == e.to:
+            return .None
+        indeg[e.to] += 1
+    let mut rank: List[usize] = [for _ in graph.nodes => 0]
+    let mut queue: List[usize] = []
+    for i in 0..n:
+        if indeg[i] == 0:
+            queue.push(i)
+    let seen = 0
+    let head = 0
+    while head < queue.len():
+        u := queue[head]
+        head += 1
+        seen += 1
+        for e in graph.edges:
+            if e.from == u:
+                rank[e.to] = max(rank[e.to], rank[u] + 1)
+                indeg[e.to] -= 1
+                if indeg[e.to] == 0:
+                    queue.push(e.to)
+    if seen == n: .Some(rank) else: .None
+
+GAP := 4
+
+## Place `members` left to right in order, each as close to its wanted left
+## edge as the one before it allows.
+fn pack(
+    xs: &mut List[i64],
+    members: &List[usize],
+    wanted: &List[i64],
+    widths: &List[usize],
+) -> void:
+    let prev_right: i64 = -1000000
+    for m in members:
+        let x = wanted[m]
+        if x < prev_right + i64(GAP):
+            x = prev_right + i64(GAP)
+        xs[m] = x
+        prev_right = x + i64(widths[m])
+
+fn center(xs: &List[i64], widths: &List[usize], i: usize) -> i64:
+    xs[i] + i64(widths[i] / 2)
+
+## True when every parent of `m` has `m` as its only child.
+fn only_children(graph: &Graph, m: usize) -> bool:
+    for e in graph.edges:
+        if e.to == m:
+            for other in graph.edges:
+                if other.from == e.from && other.to != m:
+                    return false
+    true
+
+## Center each node below its parents, rank by rank; the first pass also
+## orders each rank by those centers.
+fn downward(
+    graph: &Graph,
+    members: &mut List[List[usize]],
+    widths: &List[usize],
+    xs: &mut List[i64],
+    wanted: &mut List[i64],
+    reorder: bool,
+) -> void:
+    for r in 1..members.len():
+        for m in members[r]:
+            if !reorder && !only_children(graph, m):
+                wanted[m] = xs[m]
+                continue
+            let sum: i64 = 0
+            let count: i64 = 0
+            for e in graph.edges:
+                if e.to == m:
+                    sum += center(xs, widths, e.from)
+                    count += 1
+            wanted[m] = if count > 0: sum / count - i64(widths[m] / 2) else: xs[m]
+        if reorder:
+            members[r] = members[r].sorted_by_key(fn(m): wanted[*m] + i64(widths[*m] / 2))
+        pack(xs, &members[r], wanted, widths)
+
+fn layered(graph: &Graph, bottom_up: bool) -> string?:
+    let .Some(rank) = ranks_of(graph) else:
+        return .None
+    n := graph.nodes.len()
+    let rank_count = 0
+    for r in rank:
+        rank_count = max(rank_count, r + 1)
+    let mut members: List[List[usize]] = [for _ in 0..rank_count => []]
+    for i in 0..n:
+        members[rank[i]].push(i)
+    widths := graph.nodes.map(fn(node): node_width(node))
+    let mut xs: List[i64] = [for _ in 0..n => +0]
+    let mut wanted: List[i64] = [for _ in 0..n => +0]
+    pack(&mut xs, &members[0], &wanted, &widths)
+    downward(graph, &mut members, &widths, &mut xs, &mut wanted, true)
+    let r = rank_count
+    while r > 1:
+        r -= 1
+        up := r - 1
+        for m in members[up]:
+            let sum: i64 = 0
+            let count: i64 = 0
+            for e in graph.edges:
+                if e.from == m:
+                    sum += center(&xs, &widths, e.to)
+                    count += 1
+            wanted[m] = if count > 0: sum / count - i64(widths[m] / 2) else: xs[m]
+        pack(&mut xs, &members[up], &wanted, &widths)
+    downward(graph, &mut members, &widths, &mut xs, &mut wanted, false)
+    let min_x: i64 = 1000000
+    for x in xs:
+        if x < min_x:
+            min_x = x
+    let mut left: List[usize] = xs.map(fn(x): usize(x - min_x))
+    # exit and entry columns, spread over each node's bottom and top edge
+    let mut exit_x: List[usize] = [for _ in graph.edges => 0]
+    let mut entry_x: List[usize] = [for _ in graph.edges => 0]
+    for i in 0..n:
+        let mut outs: List[usize] = []
+        let mut ins: List[usize] = []
+        for (k, e) in graph.edges.iter().enumerate():
+            if e.from == i:
+                outs.push(k)
+            if e.to == i:
+                ins.push(k)
+        outs = outs.sorted_by_key(fn(k): left[graph.edges[*k].to])
+        ins = ins.sorted_by_key(fn(k): left[graph.edges[*k].from])
+        for (j, k) in outs.iter().enumerate():
+            exit_x[k] = spread(left[i], widths[i], j, outs.len())
+        for (j, k) in ins.iter().enumerate():
+            entry_x[k] = spread(left[i], widths[i], j, ins.len())
+    # rows: rank heights and the gap above each rank
+    let mut rank_h: List[usize] = [for _ in 0..rank_count => 0]
+    for i in 0..n:
+        rank_h[rank[i]] = max(rank_h[rank[i]], node_height(&graph.nodes[i]))
+    let mut gap_h: List[usize] = [for _ in 0..rank_count => 0]
+    for e in graph.edges:
+        need := if e.label == "": 3 else: 6
+        gap_h[rank[e.to]] = max(gap_h[rank[e.to]], need)
+    let mut top: List[usize] = [for _ in 0..rank_count => 0]
+    let y = 0
+    for r in 0..rank_count:
+        y += gap_h[r]
+        top[r] = y
+        y += rank_h[r]
+    let width = 0
+    for i in 0..n:
+        width = max(width, left[i] + widths[i])
+    let mut canvas = Canvas::new(width + 64, y)
+    for i in 0..n:
+        draw_node(&mut canvas, left[i], top[rank[i]], &graph.nodes[i])
+    for (k, e) in graph.edges.iter().enumerate():
+        route(
+            &mut canvas,
+            &e,
+            exit_x[k],
+            top[rank[e.from]] + node_height(&graph.nodes[e.from]),
+            entry_x[k],
+            top[rank[e.to]],
+            gap_h[rank[e.to]],
+        )
+    if bottom_up:
+        return .Some(flip(canvas.render()))
+    .Some(canvas.render())
+
+fn spread(x: usize, w: usize, j: usize, count: usize) -> usize:
+    if count <= 1 || w < 4:
+        return x + w / 2
+    x + 1 + j * (w - 3) / (count - 1)
+
+## Draw one edge from (sx, sy) down to the row above (tx, ty).
+fn route(
+    canvas: &mut Canvas,
+    e: &Edge,
+    sx: usize,
+    sy: usize,
+    tx: usize,
+    ty: usize,
+    gap: usize,
+) -> void:
+    gap_top := ty - gap
+    labeled := e.label != ""
+    turn := if labeled: gap_top else: gap_top + 1
+    s := stem_char(e.stroke)
+    for yy in sy..turn:
+        canvas.connect(sx, yy, true, true, false, false, e.stroke)
+    if sx == tx:
+        canvas.connect(sx, turn, true, true, false, false, e.stroke)
+    else:
+        goes_right := tx > sx
+        canvas.connect(sx, turn, true, false, !goes_right, goes_right, e.stroke)
+        lo := if goes_right: sx + 1 else: tx + 1
+        hi := if goes_right: tx else: sx
+        for xx in lo..hi:
+            canvas.connect(xx, turn, false, false, true, true, e.stroke)
+        canvas.connect(tx, turn, false, true, goes_right, !goes_right, e.stroke)
+    for yy in (turn + 1)..(ty - 1):
+        canvas.connect(tx, yy, true, true, false, false, e.stroke)
+    canvas.set(tx, ty - 1, e.head.unwrap_or(s))
+    if e.both:
+        canvas.set(sx, sy, '▲')
+    if labeled:
+        lw := display_width(e.label)
+        canvas.write_str(if tx > lw / 2: tx - lw / 2 else: 0, turn + 2, e.label)
+
+fn flip(text: string) -> string:
+    let mut lines = text.split("\n")
+    lines.reverse()
+    let mut out: List[string] = []
+    for line in lines:
+        let flipped: string = line.chars().map(fn(c): flip_char(c)).collect()
+        out.push(flipped)
+    out.join("\n")
+
+fn flip_char(c: char) -> char:
+    match c:
+        '┌' => '└'
+        '└' => '┌'
+        '┐' => '┘'
+        '┘' => '┐'
+        '╭' => '╰'
+        '╰' => '╭'
+        '╮' => '╯'
+        '╯' => '╮'
+        '┬' => '┴'
+        '┴' => '┬'
+        '▼' => '▲'
+        '▲' => '▼'
+        _ => c
+
+## Render a flowchart, or `.None` when it is not one this renderer supports.
+pub fn render(source: string) -> string?:
+    let .Some(graph) = parse(source) else:
+        return .None
+    vertical := graph.direction == "TD" || graph.direction == "TB" || graph.direction == "BT"
+    match chain_order(&graph):
+        .Some(order) =>
+            if vertical:
+                return .Some(vertical_chain(&graph, order, graph.direction == "BT"))
+            return .Some(horizontal_chain(&graph, order, graph.direction == "RL"))
+        .None => pass
+    if !vertical:
+        return .None
+    let mut g = graph
+    if graph.direction == "BT":
+        for node in &mut g.nodes:
+            node.lines.reverse()
+    layered(&g, graph.direction == "BT")
+
+tests:
+    it("draws a top-down chain like mmdflux"):
+        out := render("graph TD\n    A[Start] --> B[End]")
+        assert_equal(
+            out,
+            .Some(
+                "┌───────┐\n│ Start │\n└───────┘\n    │\n    │\n    ▼\n ┌─────┐\n │ End │\n └─────┘",
+            ),
+        )
+
+    it("draws labels, styles and bottom-up chains"):
+        assert_equal(
+            render("graph TD\n    A[Start] -->|go| B[End]"),
+            .Some(
+                "┌───────┐\n│ Start │\n└───────┘\n    │\n   go\n    │\n    │\n    │\n    ▼\n ┌─────┐\n │ End │\n └─────┘",
+            ),
+        )
+        assert_equal(
+            render("graph BT\n    A --> B"),
+            .Some("┌───┐\n│ B │\n└───┘\n  ▲\n  │\n  │\n┌───┐\n│ A │\n└───┘"),
+        )
+
+    it("parses links, shapes and labels"):
+        let .Some(g) = parse(
+            "graph LR\n    A((Circle)) -- text --> B{Rhombus}\n    B -.-> C[(Db)]",
+        ) else:
+            panic("parse")
+        assert_equal(g.nodes.len(), 3)
+        assert_equal(g.edges[0].label, "text")
+        assert_equal(g.nodes[1].shape, Shape.Diamond)
+        assert_equal(g.edges[1].stroke, Stroke.Dotted)
+
+    it("refuses subgraphs and cycles"):
+        assert_equal(render("graph TD\n    subgraph one\n    a1-->a2\n    end"), .None)
+        assert_equal(render("graph TD\n    A --> B\n    B --> A"), .None)

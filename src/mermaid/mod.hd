@@ -1,0 +1,545 @@
+## Mermaid diagrams as text (Leaf's `markdown/mermaid.rs`). Leaf draws with
+## mmdflux; here `self.sequence` and `self.flowchart` stand in for it (see
+## those modules for what they support). Pie charts, the vertical class-card
+## fallback and source colorizing follow Leaf exactly.
+
+use std.cmp.max
+use std.text.StringBuilder
+use pkg.style.{Span, Style}
+use pkg.theme.MarkdownTheme
+use pkg.width.{clusters, display_width, truncate_display_width}
+use self.flowchart
+use self.sequence
+
+## The diagram drawn as text, or `.None` when it cannot be drawn within
+## `max_width` columns (Leaf then shows the source instead).
+pub fn render(content: string, max_width: usize) -> string?:
+    trimmed := content.trim()
+    if trimmed == "":
+        return .None
+    if trimmed.starts_with("pie"):
+        return render_pie(trimmed).filter(fn(r): fits_width(*r, max_width))
+    rendered := render_diagram(trimmed)
+    match rendered:
+        .Some(r) =>
+            if fits_width(r, max_width):
+                return .Some(r)
+        .None => pass
+    if trimmed.starts_with("classDiagram"):
+        # Leaf asks mmdflux for a horizontal layout first; without mmdflux's
+        # class renderer the card list is the answer.
+        return render_vertical_class_diagram(trimmed, max_width)
+    let .Some(vertical) = use_vertical_direction(trimmed) else:
+        return .None
+    render_diagram(vertical).filter(fn(r): fits_width(*r, max_width))
+
+## mmdflux's `render_diagram` for the kinds this port draws.
+fn render_diagram(text: string) -> string?:
+    let first = ""
+    for line in text.lines():
+        t := line.trim()
+        if t != "" && !t.starts_with("%%") && t != "---":
+            first = t
+            break
+    words := first.replace(";", " ").split_whitespace()
+    let kind = if words.is_empty(): "" else: words[0]
+    if kind == "graph" || kind == "flowchart":
+        return flowchart.render(text)
+    if first.lower() == "sequencediagram":
+        return sequence.render(text)
+    .None
+
+fn fits_width(rendered: string, max_width: usize) -> bool:
+    if max_width == 0:
+        return false
+    for line in rendered.lines():
+        if display_width(line) > max_width:
+            return false
+    true
+
+fn leading_len(line: string) -> usize:
+    line.len() - line.trim_start().len()
+
+fn first_whitespace(text: string) -> usize?:
+    for (i, c) in text.char_indices():
+        if c.is_whitespace():
+            return .Some(i)
+    .None
+
+fn use_vertical_direction(content: string) -> string?:
+    let mut lines: List[string] = content.lines()
+    for (index, line) in lines.iter().enumerate():
+        lead := leading_len(line)
+        trimmed := line.trim_start()
+        let .Some(keyword_end) = first_whitespace(trimmed) else:
+            continue
+        keyword := trimmed.slice(0, keyword_end)
+        if keyword != "flowchart" && keyword != "graph":
+            continue
+        after := trimmed.slice(keyword_end, trimmed.len())
+        start := lead + keyword_end + leading_len(after)
+        words := line.slice(start, line.len()).split_whitespace()
+        let .Some(word) = words.first() else:
+            return .None
+        let direction = word
+        while direction.ends_with(";"):
+            direction = direction.slice(0, direction.len() - 1)
+        if direction != "LR" && direction != "RL":
+            return .None
+        lines[index] = line.slice(0, start) + "TD" + line.slice(start + direction.len(), line.len())
+        return .Some(lines.join("\n"))
+    .None
+
+fn strip_semis(text: string) -> string:
+    let t = text
+    while t.ends_with(";"):
+        t = t.slice(0, t.len() - 1)
+    t
+
+## Whether the class cards laid side by side overflow `max_width`.
+fn horizontal_class_layout_cannot_fit(content: string, max_width: usize) -> bool:
+    let total = 0
+    let card = 0
+    let in_block = false
+    for (i, line) in content.lines().iter().enumerate():
+        if i == 0:
+            continue
+        trimmed := line.trim()
+        if trimmed == "":
+            continue
+        match trimmed.strip_prefix("class "):
+            .Some(decl) =>
+                let name = decl
+                while name.ends_with("{"):
+                    name = name.slice(0, name.len() - 1)
+                in_block = decl.ends_with("{")
+                card = display_width(name.trim())
+                if !in_block:
+                    total += card + 4
+                    if total > max_width:
+                        return true
+                    card = 0
+                continue
+            .None => pass
+        if in_block:
+            if trimmed == "}":
+                total += card + 4
+                if total > max_width:
+                    return true
+                card = 0
+                in_block = false
+                continue
+            card = max(card, display_width(trimmed))
+    if in_block:
+        total += card + 4
+    total > max_width
+
+struct ClassBlock:
+    name: string
+    members: List[string] = []
+
+fn looks_like_class_relationship(line: string) -> bool:
+    for part in line.split_whitespace():
+        if part.contains("--") || part.contains("..") || part.contains("<|") || part.contains("|>"):
+            return true
+    false
+
+fn render_vertical_class_diagram(content: string, max_width: usize) -> string?:
+    if max_width < 12:
+        return .None
+    let mut classes: List[ClassBlock] = []
+    let mut relationships: List[string] = []
+    let current: ClassBlock? = .None
+    for (i, source_line) in content.lines().iter().enumerate():
+        if i == 0:
+            continue
+        line := source_line.trim()
+        if line == "" || line.starts_with("direction "):
+            continue
+        match current:
+            .Some(block) =>
+                if line == "}":
+                    classes.push(block)
+                    current = .None
+                else:
+                    current = .Some(ClassBlock { ...block, members: [block.members..., line] })
+                continue
+            .None => pass
+        match line.strip_prefix("class "):
+            .Some(decl) =>
+                match decl.strip_suffix("{"):
+                    .Some(name) => current = .Some(ClassBlock { name: name.trim() })
+                    .None => classes.push(ClassBlock { name: decl.trim() })
+                continue
+            .None => pass
+        if looks_like_class_relationship(line):
+            relationships.push(line)
+    match current:
+        .Some(block) => classes.push(block)
+        .None => pass
+    if classes.is_empty():
+        return .None
+    let widest = 0
+    for class in classes:
+        widest = max(widest, display_width(class.name))
+        for member in class.members:
+            widest = max(widest, display_width(member))
+    let card_width = widest + 4
+    if card_width < 12:
+        card_width = 12
+    if card_width > max_width:
+        card_width = max_width
+    inner := card_width - 2
+    text_width := if inner > 3: inner - 2 else: 1
+    border := "─".repeat(inner)
+    out := StringBuilder::new()
+    for (index, class) in classes.iter().enumerate():
+        if index > 0:
+            out.push("\n")
+        out.push("┌$border┐\n")
+        push_card_text(out, class.name, text_width, inner)
+        if !class.members.is_empty():
+            out.push("├$border┤\n")
+            for member in class.members:
+                push_card_text(out, member, text_width, inner)
+        out.push("└$border┘\n")
+    if !relationships.is_empty():
+        out.push("\n")
+        heading := truncate_display_width("Relationships", max_width)
+        out.push("$heading\n")
+        out.push("─".repeat(display_width(heading)) + "\n")
+        for relationship in relationships:
+            push_prefixed_wrapped_text(out, relationship, "• ", "  ", max_width)
+    .Some(out.build().trim_end())
+
+fn push_card_text(
+    out: *mut StringBuilder,
+    text: string,
+    text_width: usize,
+    inner_width: usize,
+) -> void:
+    for line in wrap_display_text(text, text_width):
+        used := display_width(line) + 1
+        padding := if inner_width > used: inner_width - used else: 0
+        out.push("│ $line" + " ".repeat(padding) + "│\n")
+
+fn push_prefixed_wrapped_text(
+    out: *mut StringBuilder,
+    text: string,
+    first_prefix: string,
+    continuation_prefix: string,
+    max_width: usize,
+) -> void:
+    fw := display_width(first_prefix)
+    cw := display_width(continuation_prefix)
+    first_budget := if max_width > fw: max(max_width - fw, 1) else: 1
+    cont_budget := if max_width > cw: max(max_width - cw, 1) else: 1
+    let current = ""
+    let first_line = true
+    words := text.split_whitespace()
+    for word in words:
+        budget := if first_line: first_budget else: cont_budget
+        separator := if current == "": 0 else: 1
+        if display_width(current) + separator + display_width(word) <= budget:
+            if separator > 0:
+                current = current + " "
+            current = current + word
+            continue
+        if current != "":
+            out.push((if first_line: first_prefix else: continuation_prefix) + current + "\n")
+            current = ""
+            first_line = false
+        let remaining = word
+        while remaining != "":
+            b := if first_line: first_budget else: cont_budget
+            chunks := wrap_display_text(remaining, b)
+            let .Some(chunk) = chunks.first() else:
+                break
+            current = current + chunk
+            remaining = remaining.slice(chunk.len(), remaining.len())
+            if remaining != "":
+                out.push((if first_line: first_prefix else: continuation_prefix) + current + "\n")
+                current = ""
+                first_line = false
+    if current != "":
+        out.push((if first_line: first_prefix else: continuation_prefix) + current + "\n")
+    else if words.is_empty():
+        out.push("$first_prefix\n")
+
+fn wrap_display_text(text: string, max_width: usize) -> List[string]:
+    if text == "":
+        return [""]
+    let mut lines: List[string] = []
+    let current = ""
+    let current_width = 0
+    for word in text.split_whitespace():
+        word_width := display_width(word)
+        separator := if current == "": 0 else: 1
+        if current_width + separator + word_width <= max_width:
+            if separator > 0:
+                current = current + " "
+            current = current + word
+            current_width += separator + word_width
+            continue
+        if current != "":
+            lines.push(current)
+            current = ""
+        let remainder = word
+        let remainder_width = word_width
+        while remainder_width > max_width:
+            let split = 0
+            let acc = 0
+            for (cluster, w) in clusters(remainder):
+                if acc + w > max_width:
+                    break
+                acc += w
+                split += cluster.len()
+            if split == 0:
+                parts := clusters(remainder)
+                split = if parts.len() > 1: parts[0]._0.len() else: remainder.len()
+                acc = display_width(remainder.slice(0, split))
+            lines.push(remainder.slice(0, split))
+            remainder = remainder.slice(split, remainder.len())
+            remainder_width = if remainder_width > acc: remainder_width - acc else: 0
+        current = current + remainder
+        current_width = remainder_width
+    if current != "":
+        lines.push(current)
+    lines
+
+fn render_pie(content: string) -> string?:
+    let title = ""
+    let mut entries: List[(string, f64)] = []
+    for raw in content.lines():
+        line := raw.trim()
+        if line == "":
+            continue
+        match line.strip_prefix("pie"):
+            .Some(rest_raw) =>
+                rest := rest_raw.trim()
+                if rest == "":
+                    continue
+                match rest.strip_prefix("title"):
+                    .Some(t) => title = t.trim()
+                    .None => pass
+                continue
+            .None => pass
+        match line.strip_prefix("title"):
+            .Some(rest) =>
+                title = rest.trim()
+                continue
+            .None => pass
+        let .Some(colon) = line.rfind(":") else:
+            continue
+        label := trim_quotes(line.slice(0, colon).trim())
+        match line.slice(colon + 1, line.len()).trim().parse::[f64]():
+            .Ok(value) => entries.push((label, value))
+            .Err(_) => pass
+    if entries.is_empty():
+        return .None
+    let total = 0.0
+    for entry in entries:
+        total += entry._1
+    if total <= 0.0:
+        return .None
+    let label_width = 0
+    for entry in entries:
+        label_width = max(label_width, entry._0.len())
+    bar_max := 32
+    out := StringBuilder::new()
+    if title != "":
+        out.push("$title\n")
+    for (label, value) in entries:
+        pct := value / total * 100.0
+        units := pct / 100.0 * f64(bar_max)
+        filled := usize(units.trunc())
+        half := usize((units * 2.0).trunc()) % 2 == 1
+        bar := "█".repeat(filled) + (if half: "▌" else: "")
+        out.push(
+            bar.pad_end(bar_max + 1)
+            + " "
+            + label.pad_end(label_width)
+            + " "
+            + pct.to_fixed(1).pad_start(5)
+            + "%\n",
+        )
+    .Some(out.build())
+
+## Rust's `trim_matches('"')`.
+fn trim_quotes(text: string) -> string:
+    let t = text
+    while t.starts_with("\""):
+        t = t.slice(1, t.len())
+    while t.ends_with("\""):
+        t = t.slice(0, t.len() - 1)
+    t
+
+# ---- colorizing the source ----
+
+## Mermaid source line split into colored spans.
+pub fn colorize_line(line: string, theme: &MarkdownTheme) -> List[Span]:
+    keyword := Style::fg(theme.mermaid_keyword)
+    arrow := Style::fg(theme.mermaid_arrow)
+    label := Style::fg(theme.mermaid_label)
+    plain := Style::fg(theme.mermaid_block_fg)
+    let mut spans: List[Span] = []
+    let rest = line
+    while rest != "":
+        match rest.find("|"):
+            .Some(pos) =>
+                before := rest.slice(0, pos)
+                if before != "":
+                    tokenize_segment(before, keyword, arrow, plain, &mut spans)
+                after := rest.slice(pos + 1, rest.len())
+                match after.find("|"):
+                    .Some(end) =>
+                        spans.push(Span::styled("|" + after.slice(0, end) + "|", label))
+                        rest = after.slice(end + 1, after.len())
+                    .None =>
+                        spans.push(Span::styled("|", plain))
+                        rest = after
+            .None =>
+                tokenize_segment(rest, keyword, arrow, plain, &mut spans)
+                break
+    if spans.is_empty():
+        spans.push(Span::styled(line, plain))
+    spans
+
+fn is_ascii_alpha(b: u8) -> bool:
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+fn is_ascii_alnum(b: u8) -> bool:
+    is_ascii_alpha(b) || (b >= 48 && b <= 57)
+
+fn tokenize_segment(
+    segment: string,
+    keyword: Style,
+    arrow: Style,
+    plain: Style,
+    spans: &mut List[Span],
+) -> void:
+    let bytes: List[u8] = segment.bytes().collect()
+    let i = 0
+    while i < bytes.len():
+        match try_match_arrow(segment.slice(i, segment.len())):
+            .Some(found) =>
+                spans.push(Span::styled(found, arrow))
+                i += found.len()
+                continue
+            .None => pass
+        if is_ascii_alpha(bytes[i]) || bytes[i] == 95:
+            start := i
+            while i < bytes.len() && (is_ascii_alnum(bytes[i]) || bytes[i] == 95 || bytes[i] == 45):
+                i += 1
+            word := segment.slice(start, i)
+            spans.push(Span::styled(word, if is_keyword(word): keyword else: plain))
+            continue
+        start := i
+        while i < bytes.len():
+            b := bytes[i]
+            if is_ascii_alpha(b) || b == 95 || b == 124:
+                break
+            if try_match_arrow(segment.slice(i, segment.len())).is_some():
+                break
+            i += if b < 0x80: 1 else if b < 0xE0: 2 else if b < 0xF0: 3 else: 4
+        if i > start:
+            spans.push(Span::styled(segment.slice(start, i), plain))
+
+fn try_match_arrow(s: string) -> string?:
+    for pattern in ["-.->", "==>", "-->", "---", "-.-", "-..", "->", "--"]:
+        if s.starts_with(pattern):
+            return .Some(pattern)
+    .None
+
+fn is_keyword(word: string) -> bool:
+    [
+        "flowchart",
+        "graph",
+        "sequenceDiagram",
+        "classDiagram",
+        "stateDiagram",
+        "stateDiagram-v2",
+        "erDiagram",
+        "gantt",
+        "pie",
+        "journey",
+        "gitGraph",
+        "mindmap",
+        "timeline",
+        "sankey-beta",
+        "quadrantChart",
+        "requirementDiagram",
+        "C4Context",
+        "block-beta",
+        "xychart-beta",
+        "kanban",
+        "architecture-beta",
+        "TB",
+        "TD",
+        "BT",
+        "LR",
+        "RL",
+        "subgraph",
+        "end",
+        "section",
+        "title",
+        "participant",
+        "actor",
+        "loop",
+        "alt",
+        "else",
+        "opt",
+        "par",
+        "critical",
+        "break",
+        "rect",
+        "note",
+        "activate",
+        "deactivate",
+        "class",
+        "state",
+        "dateFormat",
+        "axisFormat",
+        "style",
+        "classDef",
+        "click",
+    ].contains(&word)
+
+tests:
+    use pkg.theme.base_dark_markdown
+
+    it("reports whether horizontal class cards fit"):
+        content := "classDiagram\n  class Aaaaaaaaaaaaaaaaaaaa\n  class Bbbbbbbbbbbbbbbbbbbb\n"
+        assert(horizontal_class_layout_cannot_fit(content, 30))
+        assert(!horizontal_class_layout_cannot_fit(content, 60))
+        assert(!horizontal_class_layout_cannot_fit("classDiagram\n  class Client\n", 20))
+        assert(!horizontal_class_layout_cannot_fit("classDiagram\n", 10))
+
+    it("switches a left-right flowchart to top-down"):
+        assert_equal(use_vertical_direction("graph LR;\n  A --> B"), .Some("graph TD;\n  A --> B"))
+        assert_equal(use_vertical_direction("graph TD\n  A --> B"), .None)
+
+    it("draws pie charts like Leaf"):
+        out := render("pie title Pets\n    \"Dogs\" : 386\n    \"Cats\" : 85", 80).unwrap_or("")
+        assert(out.starts_with("Pets\n"))
+        assert(out.contains(" Dogs  82.0%"))
+        assert_equal(render("pie\n    \"Zero\" : 0", 80), .None)
+
+    it("draws class cards when nothing else fits"):
+        out := render(
+            "classDiagram\n    class Animal {\n        +eat()\n    }\n    Animal <|-- Dog",
+            40,
+        )
+            .unwrap_or("")
+        assert(
+            out.starts_with("┌──────────┐\n│ Animal   │\n├──────────┤\n│ +eat()   │\n└──────────┘"),
+        )
+        assert(out.ends_with("Relationships\n─────────────\n• Animal <|-- Dog"))
+
+    it("colors keywords, arrows and labels"):
+        theme := base_dark_markdown()
+        spans := colorize_line("    A -->|yes| B", &theme)
+        assert_equal(spans.map(fn(s): s.content), ["    ", "A", " ", "-->", "|yes|", " ", "B"])
+        assert_equal(spans[3].style, Style::fg(theme.mermaid_arrow))
+        assert_equal(spans[4].style, Style::fg(theme.mermaid_label))
+        assert_equal(colorize_line("graph TD", &theme)[0].style, Style::fg(theme.mermaid_keyword))

@@ -1,0 +1,202 @@
+## A character grid for diagrams, after mmdflux's `render/text/canvas.rs`:
+## cells remember their line connections so crossings merge into junctions.
+
+use std.text.StringBuilder
+use pkg.width.char_width
+
+@derive(Eq, Debug)
+pub enum Stroke:
+    Solid
+    Dotted
+    Thick
+
+@derive(Eq, Debug)
+pub struct Cell:
+    pub ch: char = ' '
+    pub up: bool = false
+    pub down: bool = false
+    pub left: bool = false
+    pub right: bool = false
+    pub node: bool = false
+    pub cont: bool = false
+
+pub struct Canvas:
+    pub width: usize
+    pub height: usize
+    pub cells: List[List[Cell]]
+
+fn is_arrow(c: char) -> bool:
+    "▲▼◄►x○△▽◁▷◆◇".contains(c.to_string())
+
+fn is_heavy(c: char) -> bool:
+    "━┃┏┓┗┛┳┻┣┫╋".contains(c.to_string())
+
+## The light junction glyph for a set of connections.
+pub fn junction(up: bool, down: bool, left: bool, right: bool) -> char:
+    match (up, down, left, right):
+        (true, true, true, true) => '┼'
+        (true, true, false, true) => '├'
+        (true, true, true, false) => '┤'
+        (false, true, true, true) => '┬'
+        (true, false, true, true) => '┴'
+        (false, true, false, true) => '┌'
+        (false, true, true, false) => '┐'
+        (true, false, false, true) => '└'
+        (true, false, true, false) => '┘'
+        (true, true, false, false) => '│'
+        (false, false, true, true) => '─'
+        (true, false, false, false) => '│'
+        (false, true, false, false) => '│'
+        (false, false, true, false) => '─'
+        (false, false, false, true) => '─'
+        _ => ' '
+
+fn junction_heavy(up: bool, down: bool, left: bool, right: bool) -> char:
+    match (up, down, left, right):
+        (true, true, true, true) => '╋'
+        (false, true, true, true) => '┳'
+        (true, false, true, true) => '┻'
+        (true, true, false, true) => '┣'
+        (true, true, true, false) => '┫'
+        (true, true, false, false) => '┃'
+        (false, false, true, true) => '━'
+        (false, true, false, true) => '┏'
+        (false, true, true, false) => '┓'
+        (true, false, false, true) => '┗'
+        (true, false, true, false) => '┛'
+        (true, false, false, false) => '┃'
+        (false, true, false, false) => '┃'
+        (false, false, true, false) => '━'
+        (false, false, false, true) => '━'
+        _ => ' '
+
+impl Canvas:
+    pub fn new(width: usize, height: usize) -> Canvas:
+        let mut rows: List[List[Cell]] = []
+        for _ in 0..height:
+            let mut row: List[Cell] = []
+            for _ in 0..width:
+                row.push(Cell {})
+            rows.push(row)
+        Canvas { width: width, height: height, cells: rows }
+
+    fn in_bounds(&self, x: usize, y: usize) -> bool:
+        y < self.height && x < self.width
+
+    fn after_write(&mut self, x: usize, y: usize, was_cont: bool) -> void:
+        if was_cont && x > 0:
+            if char_width(self.cells[y][x - 1].ch) == 2:
+                self.cells[y][x - 1].ch = ' '
+        if x + 1 < self.width && self.cells[y][x + 1].cont:
+            self.cells[y][x + 1].cont = false
+            self.cells[y][x + 1].ch = ' '
+
+    ## Put `ch` at (x, y); a wide character reserves the next cell.
+    pub fn set(&mut self, x: usize, y: usize, ch: char) -> void:
+        if !self.in_bounds(x, y):
+            return
+        was_cont := self.cells[y][x].cont
+        self.cells[y][x].ch = ch
+        self.cells[y][x].cont = false
+        self.after_write(x, y, was_cont)
+        if char_width(ch) == 2 && x + 1 < self.width:
+            self.cells[y][x + 1].ch = ' '
+            self.cells[y][x + 1].cont = true
+
+    ## Draw a line piece at (x, y), merging with the lines already there.
+    pub fn connect(
+        &mut self,
+        x: usize,
+        y: usize,
+        up: bool,
+        down: bool,
+        left: bool,
+        right: bool,
+        stroke: Stroke,
+    ) -> void:
+        if !self.in_bounds(x, y):
+            return
+        cell := self.cells[y][x]
+        if cell.node || is_arrow(cell.ch):
+            return
+        heavy := is_heavy(cell.ch) || stroke == .Thick
+        mu := cell.up || up
+        md := cell.down || down
+        ml := cell.left || left
+        mr := cell.right || right
+        horizontal_only := (ml || mr) && !mu && !md
+        vertical_only := (mu || md) && !ml && !mr
+        let ch = ' '
+        if heavy:
+            ch = junction_heavy(mu, md, ml, mr)
+        else if stroke == .Dotted && (horizontal_only || vertical_only):
+            ch = if horizontal_only: '┄' else: '┆'
+        else:
+            ch = junction(mu, md, ml, mr)
+        self.cells[y][x] = Cell {
+            ...cell,
+            ch: ch,
+            up: mu,
+            down: md,
+            left: ml,
+            right: mr,
+            cont: false,
+        }
+        self.after_write(x, y, cell.cont)
+
+    pub fn mark_node(&mut self, x: usize, y: usize) -> void:
+        if self.in_bounds(x, y):
+            self.cells[y][x].node = true
+
+    ## Write text left to right, advancing by each character's width.
+    pub fn write_str(&mut self, x: usize, y: usize, text: string) -> void:
+        let advance = 0
+        for c in text.chars():
+            self.set(x + advance, y, c)
+            advance += char_width(c)
+
+    ## The grid as text: trailing spaces and empty edge rows trimmed, and the
+    ## common leading indent removed.
+    pub fn render(&self) -> string:
+        let mut lines: List[string] = []
+        for row in self.cells:
+            out := StringBuilder::new()
+            for cell in row:
+                if !cell.cont:
+                    out.push_char(cell.ch)
+            lines.push(out.build().trim_end())
+        let first = 0
+        while first < lines.len() && lines[first] == "":
+            first += 1
+        if first == lines.len():
+            return ""
+        let last = lines.len() - 1
+        while last > first && lines[last] == "":
+            last -= 1
+        kept := lines.slice(first, last + 1)
+        let min_indent = 1000000
+        for line in kept:
+            if line != "":
+                indent := line.len() - line.trim_start().len()
+                if indent < min_indent:
+                    min_indent = indent
+        if min_indent == 0 || min_indent == 1000000:
+            return kept.join("\n")
+        let mut stripped: List[string] = []
+        for line in kept:
+            stripped.push(if line.len() > min_indent: line.slice(min_indent, line.len()) else: line)
+        stripped.join("\n")
+
+tests:
+    it("merges crossing lines into junctions and trims output"):
+        let mut canvas = Canvas::new(6, 4)
+        canvas.connect(2, 1, true, true, false, false, .Solid)
+        canvas.connect(2, 1, false, false, true, true, .Solid)
+        canvas.write_str(3, 2, "ab")
+        assert_equal(canvas.render(), "┼\n ab")
+
+    it("draws dotted and heavy strokes"):
+        let mut canvas = Canvas::new(3, 1)
+        canvas.connect(0, 0, false, false, true, true, .Dotted)
+        canvas.connect(1, 0, false, false, true, true, .Thick)
+        assert_equal(canvas.render(), "┄━")
