@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "skills": {
+    "hd-lang": {
+      "source": "HerringtonDarkholme/hd-skill",
+      "commit": "394843c7cfa0365436e313f42c9307c5ba055464",
+      "sourceType": "github",
+      "skillPath": "skills/hd-lang/SKILL.md",
+      "computedHash": "4d1f1ebc7a10e360be094faaeea1d5ca30bd3194cba535ff70120ed555149f9e"
+    }
+  }
+}

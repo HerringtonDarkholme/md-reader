@@ -1,0 +1,19 @@
+Inline styles
+═════════════
+Plain emphasis, also emphasis, strong, strong too, both, and strike.
+Nested bold with italic inside and italic with bold inside.
+Code  let x = 1;  and  code with ` tick . Escapes: *not em*, # hash, \ 
+backslash.
+Entities: & < > © © 😀 and a literal & alone.
+A #link and #link with title.
+An autolink #https://rust-lang.org and email #me@example.com. Bare 
+https://example.org too.
+Reference #ref link and #collapsed and #shortcut.
+Image: alt text inline.
+Mark  highlighted text  and  html mark  and  html code .
+Line with hard break
+next line, and backslash break
+after it.
+bold html italic html under struck <kbd>Ctrl</kbd>
+Unicode: café, naïve, 日本語の文字, emoji 🎉👍 and combining é.
+Snake_case_word and 234 and a * lone star.

@@ -1,0 +1,48 @@
+Code Blocks with Syntax Highlighting
+════════════════════════════════════
+Read code — 40+ languages with colors, 
+line numbers, and frames.
+
+What Syntax Highlighting is
+───────────────────────────
+Syntax Highlighting renders fenced code 
+blocks with language-aware coloring, 
+decorative frames, and line numbers.
+
+Rust
+────
+┌─ rust ───────────────────────────────┐
+│1│ fn main() {                        │
+│2│     let name = "leaf";             │
+│3│     println!("Hello from {}!", nam │
+│ │ e);                                │
+│4│ }                                  │
+└─┴────────────────────────────────────┘
+
+Python
+──────
+┌─ python ─────────────────────────────┐
+│1│ def fibonacci(n):                  │
+│2│     a, b = 0, 1                    │
+│3│     for _ in range(n):             │
+│4│         a, b = b, a + b            │
+│5│     return a                       │
+└─┴────────────────────────────────────┘
+
+JavaScript
+──────────
+┌─ javascript ─────────────────────────┐
+│1│ const greet = (name) => {          │
+│2│     return `Hello, ${name}!`;      │
+│3│ };                                 │
+│4│ console.log(greet("leaf"));        │
+└─┴────────────────────────────────────┘
+
+Bash
+────
+┌─ bash ───────────────────────────────┐
+│1│ #!/bin/bash                        │
+│2│ for file in *.md; do               │
+│3│     leaf --watch "$file" &         │
+│4│ done                               │
+└─┴────────────────────────────────────┘

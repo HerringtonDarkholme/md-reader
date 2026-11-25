@@ -1,0 +1,15 @@
+LaTeX / Math
+════════════
+Render formulas — mathematical expressions directly in the terminal.
+
+What LaTeX Rendering is
+───────────────────────
+LaTeX Rendering converts mathematical formulas into Unicode symbols right in the
+terminal — a rare feature for a terminal viewer.
+
+Einstein’s famous equation:  E = mc² 
+
+Euler–Poisson integral:
+┌─ latex ────────────────────────────────────┐
+│1│ ∫₀^(∞) e^(−x²) dx = √(π)/2               │
+└─┴──────────────────────────────────────────┘

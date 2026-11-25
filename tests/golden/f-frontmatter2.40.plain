@@ -1,0 +1,15 @@
+┌───────────────────┬──────────────────┐
+│ title             │ description      │
+╞═══════════════════╪══════════════════╡
+│ A rather long     │ This description │
+│ title for a       │ is intentionally │
+│ document that     │ verbose so that  │
+│ keeps going and   │ the key value    │
+│ going             │ table must       │
+│                   │ choose a         │
+│                   │ vertical layout  │
+│                   │ instead of       │
+│                   │ horizontal       │
+└───────────────────┴──────────────────┘
+
+Body text.

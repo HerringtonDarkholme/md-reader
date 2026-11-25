@@ -1,0 +1,37 @@
+Tables
+══════
+Structured data — rendered with Unicode 
+borders and column alignment.
+
+What Table Rendering is
+───────────────────────
+Table Rendering displays Markdown tables
+with box-drawing borders, column 
+alignment, and support for inline code 
+and LaTeX in cells.
+
+┌─────────┬────────────┬──────────┬────┐
+│ Feature │   Syntax   │ Rendered │ Al │
+│         │            │          │ ig │
+│         │            │          │  n │
+╞═════════╪════════════╪══════════╪════╡
+│ Code    │   `code`   │  code    │  c  
+│
+│         │            │          │  o  
+│
+│         │            │          │  d  
+│
+│         │            │          │  e  
+│
+├─────────┼────────────┼──────────┼────┤
+│ Math    │  $E=mc^2$  │  E=mc²   │  E  
+│
+│         │            │          │  =  
+│
+│         │            │          │  m  
+│
+│         │            │          │  c  
+│
+│         │            │          │  ²  
+│
+└─────────┴────────────┴──────────┴────┘

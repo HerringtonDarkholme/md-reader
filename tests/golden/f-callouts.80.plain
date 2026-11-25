@@ -1,0 +1,25 @@
+Callouts
+════════
+▏ [i] Note
+▏ Useful information.
+
+▏ [*] Tip
+▏ Helpful advice.
+
+▏ [!] Important
+▏ Key information.
+
+▏ [!] Warning
+▏ Urgent info.
+
+▏ [x] Caution
+▏ Risky stuff.
+
+▏ [!NOTE] Custom title here
+▏ With body text.
+
+▏ [i] Note
+▏ lowercase marker.
+
+▏ [!UNKNOWN]
+▏ Not a callout.

@@ -1,0 +1,23 @@
+Mermaid Diagrams
+════════════════
+Visualize flows — diagrams rendered as ASCII art in the terminal.
+
+What Mermaid Rendering is
+─────────────────────────
+Mermaid Rendering converts diagram definitions into visual ASCII art right in 
+the terminal — no browser or image viewer needed.
+
+Sequence Diagram
+────────────────
+┌─ mermaid ─────────────────────────────────────────┐
+│ ┌──────┐          ┌──────────┐          ┌──────┐  │
+│ │ User │          │ Terminal │          │ Leaf │  │
+│ └───┬──┘          └─────┬────┘          └───┬──┘  │
+│     │                   │                   │     │
+│     │─leaf README.md───>│                   │     │
+│     │                   │                   │     │
+│     │                   │<┄render preview┄┄┄│     │
+│     │                   │                   │     │
+│     │─q (quit)─────────────────────────────>│     │
+│     │                   │                   │     │
+└───────────────────────────────────────────────────┘

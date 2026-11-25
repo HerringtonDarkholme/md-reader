@@ -1,0 +1,18 @@
+Footnotes
+═════════
+Here is a footnote reference¹, another²,
+and a repeat¹.
+
+Text with an undefined ref³.
+┌─ text ───────────────────────────────┐
+│1│ Indented continuation paragraph.   │
+└─┴────────────────────────────────────┘
+
+More text after definitions.
+
+────────────────────────────────────────
+
+Notes
+─────
+¹ The first footnote.
+² A named footnote with bold and  code .

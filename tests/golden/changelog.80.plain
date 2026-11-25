@@ -1,0 +1,559 @@
+Changelog
+═════════
+All notable changes to this project will be documented in this file.
+
+The format is based on #Keep a Changelog,
+and this project adheres to #Semantic Versioning.
+
+[#1.28.3] - 2026-09-28
+──────────────────────
+Fixed
+• keep latex script markers (##303)
+• editor line middle viewport (##300)
+• mouse capture symmetry (##299)
+• mouse capture after editor (##293)
+• responsive mermaid layout (##288)
+• wrap graphemes emoji vs16 (##283)
+• skip invalid mark pairs (##281)
+• table link marker overflow (##275)
+• rustls cargo audit error (##276)
+
+Changed
+• setup pr-check workflow (##308)
+• hyper link prefix config (##304)
+• warn unsigned commit (##302)
+• document line numbers (##291)
+• support inline html tags (##290)
+• support editor env var (##289)
+
+[#1.28.2] - 2026-09-14
+──────────────────────
+Docs
+• commit validation guide (##267)
+
+Fixed
+• show path copy feedback (##273)
+• skip startup cursor query (##264)
+
+Changed
+• ci-check gpg signature (##269)
+
+[#1.28.1] - 2026-08-31
+──────────────────────
+Changed
+• nushell auto completion (##257)
+• goto line with colon (##256)
+
+[#1.28.0] - 2026-08-16
+──────────────────────
+Added
+• open last file from history (##252)
+• fuzzy picker cli pre-fill (##247)
+• file history picker (##245)
+
+Changed
+• fuzzy and history completion (##250)
+• file history list (##251)
+• keyword in cli usage (##249)
+• file history edit or remove (##248)
+
+[#1.27.1] - 2026-08-12
+──────────────────────
+Docs
+• update readme content (##238)
+
+Fixed
+• cargo audit warnings (##244)
+
+Changed
+• ci-check commit length (##243)
+• improve workflow names (##239)
+
+[#1.27.0] - 2026-08-05
+──────────────────────
+Docs
+• windows scoop install guide (##228)
+• homebrew installation guide (##224)
+
+Added
+• markdown footnotes rendering (##237)
+• custom file picker width (##236)
+• cargo install support (##225)
+
+Changed
+• interactive uninstall scripts (##234)
+• auto complete removal command (##232)
+• config removal command (##229)
+
+[#1.26.2] - 2026-07-27
+──────────────────────
+Docs
+• sync readme architecture (##222)
+
+Fixed
+• opening under wsl and kitty (##220)
+
+Changed
+• editor tab title filename (##221)
+• quit with uppercase Q (##216)
+
+[#1.26.1] - 2026-07-12
+──────────────────────
+Fixed
+• toc sticky auto-scroll (##212)
+• blockquote depth markers (##211)
+• blockquote indent in list (##210)
+• tight list flush blocks (##209)
+• tight list code-block (##208)
+
+Changed
+• self-update fallback url (##207)
+• terminal tab title filename (##206)
+
+[#1.26.0] - 2026-07-04
+──────────────────────
+Added
+• toc scroll auto-follow (##198)
+• toggle mouse capture (##193)
+• copy code-block (##191)
+• toggle code line numbers (##190)
+
+Fixed
+• toc level alignment and junction (##197)
+• thematic break metadata-block (##196)
+
+Changed
+• improve code-block hit bounds (##195)
+• code-block disable hover (##194)
+
+[#1.25.0] - 2026-06-26
+──────────────────────
+Added
+• editor config path placeholder (##189)
+• editor open visible line (##188)
+• toc mouse navigation (##184)
+
+Changed
+• toc mouse hover effect (##187)
+• update quinn-proto to 0.11.15 (##186)
+
+[#1.24.2] - 2026-06-14
+──────────────────────
+Docs
+• improve readme content (##178)
+
+Fixed
+• toc generalize heading levels (##181)
+• wrap long inline-code in table (##176)
+• detect Helix editor by ‘hx’ (##175)
+
+Changed
+• terminal text selection hint (##177)
+
+[#1.24.1] - 2026-06-08
+──────────────────────
+Docs
+• update readme and architecture (##168)
+
+Fixed
+• code-block full width (##172)
+• help popup width (##171)
+• tasklist-done on PowerShell (##170)
+• php code-block highlight (##169)
+
+[#1.24.0] - 2026-05-30
+──────────────────────
+Added
+• goto line with ctrl+l (##167)
+• line number with toggle display (##166)
+
+[#1.23.2] - 2026-05-28
+──────────────────────
+Changed
+• improve latex rendering (##164)
+• support json5 syntax highlighting (##162)
+
+[#1.23.1] - 2026-05-26
+──────────────────────
+Fixed
+• dirs and files shell completion (##161)
+
+Changed
+• auto-complete args shell completion (##160)
+• config reset shell completion (##159)
+• update help shortcuts (##157)
+• support reset configurations (##155)
+• update mmdflux to 2.5.0 (##154)
+
+[#1.23.0] - 2026-05-24
+──────────────────────
+Added
+• GitHub alert callouts (##153)
+• task list checkboxes (##152)
+• text highlighting with  mark  syntax (##151)
+
+[#1.22.3] - 2026-05-20
+──────────────────────
+Fixed
+• trailing padding in inline mode (##149)
+
+[#1.22.2] - 2026-05-17
+──────────────────────
+Fixed
+• config warnings on CLI override (##146)
+• completions shell/os check (##145)
+
+Changed
+• refacto env vars (##147)
+• configurable content width (##144)
+• auto-complete shell and dump (##143)
+
+[#1.22.1] - 2026-05-15
+──────────────────────
+Docs
+• refresh README.md content (##135)
+
+Changed
+• support directory as argument (##139)
+• add path copy shortcuts (##138)
+
+[#1.22.0] - 2026-05-13
+──────────────────────
+Added
+• shell auto-completion (##134)
+
+[#1.21.2] - 2026-05-13
+──────────────────────
+Fixed
+• open in editor iTerm2 (##132)
+• editor path with spaces (##131)
+• syntax alias fallbacks (##130)
+• long paragraphs cutoff (##129)
+• toc highlight on last header (##128)
+
+Changed
+• fallback url for migration (##133)
+
+[#1.21.1] - 2026-05-12
+──────────────────────
+Docs
+• improve readme ui (##127)
+• add VIM integration instructions for leaf (##124)
+• enhance README with download badge  (##117)
+
+Changed
+• Bind another keys for up/down navigation in file picker (##89)
+
+[#1.21.0] - 2026-05-09
+──────────────────────
+Added
+• add –inline stdout rendering (##115)
+• support extra file types (##113)
+
+[#1.20.2] - 2026-05-09
+──────────────────────
+Changed
+• resolve cargo-audit warnings (##112)
+• refacto into sub-modules (##111)
+
+[#1.20.1] - 2026-05-08
+──────────────────────
+Fixed
+• contrib refresh token (##109)
+• pr contrib refresh workflow (##107)
+• contrib refresh workflow (##106)
+• contrib image refresh (##105)
+• toc numkey navigation (##104)
+• redraw on terminal resize (##102)
+• cap max scroll at document end (##103)
+
+Changed
+• refresh contrib image (##110)
+
+[#1.20.0] - 2026-05-07
+──────────────────────
+Added
+• clickable links with hover effect (##96)
+
+Fixed
+• link marker overlap (##97)
+
+Changed
+• improve search results ux (##100)
+
+[#1.19.1] - 2026-05-06
+──────────────────────
+Docs
+• windows path tip for config (##93)
+• update contributors image link (##92)
+
+[#1.19.0] - 2026-05-06
+──────────────────────
+Docs
+• custom theme support (##83)
+
+Added
+• add custom theme support (##80)
+
+Fixed
+• verify SHA-256 checksum before installing binary (##87)
+• cargo audit ci install (##81)
+
+Changed
+• normalize nested code fences (##86)
+• reduce theme RwLock reads (##82)
+• ci workflow and gpg signing (##78)
+
+[#1.18.2] - 2026-05-03
+──────────────────────
+Fixed
+• link style with modifiers (##77)
+• nested list parent merge (##75)
+• table cell extra-space (##74)
+• watch from config (##73)
+
+[#1.18.1] - 2026-05-01
+──────────────────────
+Docs
+• add contributing section (##69)
+• add installation instructions for AUR (##68)
+
+Fixed
+• use tty input reader for piped stdin on macOS (##67)
+
+Changed
+• update mmdflux version (##70)
+
+[#1.18.0] - 2026-04-30
+──────────────────────
+Docs
+• config file support (##65)
+
+Added
+• config file support (##64)
+
+[#1.17.0] - 2026-04-28
+──────────────────────
+Docs
+• frontmatter yaml support (##62)
+
+Added
+• frontmatter yaml support (##61)
+
+[#1.16.0] - 2026-04-28
+──────────────────────
+Docs
+• mermaid render support (##60)
+
+Added
+• mermaid render support (##59)
+
+[#1.15.7] - 2026-04-28
+──────────────────────
+Changed
+• improve heading style (##57)
+
+[#1.15.6] - 2026-04-27
+──────────────────────
+Fixed
+• editor spawn output (##55)
+• table inline styles (##54)
+
+Changed
+• distinguish heading styles (##56)
+
+[#1.15.5] - 2026-04-26
+──────────────────────
+Docs
+• add features demo (##52)
+
+[#1.15.4] - 2026-04-25
+──────────────────────
+Fixed
+• inline code/latex in tables (##50)
+
+[#1.15.3] - 2026-04-24
+──────────────────────
+Fixed
+• patch rustls-webpki vuln (##48)
+
+[#1.15.2] - 2026-04-24
+──────────────────────
+Docs
+• clean-up readme sections (##46)
+
+Changed
+• add jed/xjed editors (##47)
+
+[#1.15.1] - 2026-04-24
+──────────────────────
+Docs
+• add preview image (##44)
+
+Fixed
+• windows path prefix (##43)
+
+Changed
+• detailed help output (##42)
+
+[#1.15.0] - 2026-04-23
+──────────────────────
+Added
+• latex render support (##40)
+
+[#1.14.0] - 2026-04-22
+──────────────────────
+Added
+• code line number (##39)
+
+[#1.13.0] - 2026-04-22
+──────────────────────
+Added
+• path viewer popup (##37)
+
+Changed
+• refacto modal to popup (##38)
+
+[#1.12.0] - 2026-04-20
+──────────────────────
+Added
+• interactive drag/hover scrollbar (##36)
+
+[#1.11.1] - 2026-04-20
+──────────────────────
+Docs
+• update ARCHITECTURE.md (##34)
+
+Changed
+• mouse selection shortcut (##35)
+
+[#1.11.0] - 2026-04-19
+──────────────────────
+Added
+• anytime fuzzy/browser picker (##33)
+
+[#1.10.2] - 2026-04-18
+──────────────────────
+Docs
+• npm packages readme (##32)
+
+Fixed
+• heading inline code (##31)
+
+[#1.10.1] - 2026-04-17
+──────────────────────
+Fixed
+• npm publish script (##30)
+
+[#1.10.0] - 2026-04-17
+──────────────────────
+Added
+• publish npm packages (##29)
+
+[#1.9.3] - 2026-04-17
+─────────────────────
+Changed
+• add preview image (##28)
+
+[#1.9.2] - 2026-04-17
+─────────────────────
+Changed
+• auto generate changelog (##27)
+
+[#1.9.1] - 2026-04-16
+─────────────────────
+Changed
+• improve status-bar shortcuts (##25)
+• improve watch mode (##26)
+
+[#1.9.0] - 2026-04-16
+─────────────────────
+Added
+• open in editor (##24)
+
+[#1.8.0] - 2026-04-13
+─────────────────────
+Changed
+• refacto and optimize (##23)
+
+[#1.7.0] - 2026-04-12
+─────────────────────
+Changed
+• fuzzy picker optimization (##22)
+
+[#1.6.1] - 2026-04-12
+─────────────────────
+Fixed
+• minor ux bugs (##21)
+
+[#1.6.0] - 2026-04-11
+─────────────────────
+Added
+• fuzzy markdown picker (##20)
+
+[#1.5.1] - 2026-04-11
+─────────────────────
+Docs
+• leaf update guides (##18)
+• uninstall guides (##19)
+
+[#1.5.0] - 2026-04-10
+─────────────────────
+Added
+• auto update (##17)
+
+[#1.4.2] - 2026-04-10
+─────────────────────
+Docs
+• contributing and security guides (##16)
+
+Changed
+• improve preview design (##15)
+
+[#1.4.1] - 2026-04-10
+─────────────────────
+Fixed
+• using static runners version (##14)
+
+Changed
+• update build runners version (##12)
+• update windows installer (##13)
+
+[#1.4.0] - 2026-04-10
+─────────────────────
+Changed
+• code review optimization (##11)
+
+[#1.3.0] - 2026-04-09
+─────────────────────
+Added
+• file picker (##9)
+
+Changed
+• improve windows installer (##10)
+
+[#1.2.0] - 2026-04-08
+─────────────────────
+Fixed
+• Cargo.lock version (##8)
+
+Changed
+• release installers (##5)
+• improve list alignment (##6)
+• add help modal (##7)
+
+[#1.1.0] - 2026-04-08
+─────────────────────
+Added
+• custom themes (##1)
+
+Fixed
+• workflow job name (##4)
+
+Changed
+• improve design (##2)
+• release workflows (##3)
+
+[#1.0.0] - 2026-04-07
+─────────────────────
+Initial release.
