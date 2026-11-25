@@ -154,10 +154,12 @@ fn fit_widths(widths: &mut List[usize], mins: &List[usize], render_width: usize)
             if widths[i] > mins[i] && (best.is_none() || widths[i] >= best_w):
                 best = .Some(i)
                 best_w = widths[i]
-        let .Some(i) = best else: break
+        let .Some(i) = best else:
+            break
         widths[i] -= 1
 
-fn space_frag() -> Frag: .Text(" ", CellStyle {}, false)
+fn space_frag() -> Frag:
+    .Text(" ", CellStyle {}, false)
 
 fn rebuild(frag: &Frag, text: string) -> Frag:
     match *frag:
@@ -198,7 +200,10 @@ fn wrap_cell(frags: &List[Frag], width: usize, marker: string) -> List[List[Frag
                 for word in expanded.split_whitespace():
                     ww := display_width(word)
                     if ww > width:
-                        only_marker := current.is_empty() || (current.len() == 1 && is_marker(&current[0]))
+                        only_marker := (
+                            current.is_empty()
+                            || (current.len() == 1 && is_marker(&current[0]))
+                        )
                         if !only_marker:
                             cur_w = break_row(&mut lines, &mut current, marker)
                         glue = false
@@ -293,7 +298,15 @@ fn wrap_cell(frags: &List[Frag], width: usize, marker: string) -> List[List[Frag
         lines.push([])
     lines
 
-fn align_cell(frags: &List[Frag], width: usize, align: Alignment, base: Style, is_header: bool, theme: &MarkdownTheme, marker: string) -> List[Span]:
+fn align_cell(
+    frags: &List[Frag],
+    width: usize,
+    align: Alignment,
+    base: Style,
+    is_header: bool,
+    theme: &MarkdownTheme,
+    marker: string,
+) -> List[Span]:
     let mut spans: List[Span] = []
     let content_w = 0
     for frag in frags:
@@ -317,7 +330,9 @@ fn align_cell(frags: &List[Frag], width: usize, align: Alignment, base: Style, i
                 spans.push(Span::styled(expanded, style))
             .LinkMarker(inline) =>
                 content_w += display_width(marker)
-                spans.push(Span::styled(marker, Style::fg(theme.link_icon).add_mod(inline.modifiers())))
+                spans.push(
+                    Span::styled(marker, Style::fg(theme.link_icon).add_mod(inline.modifiers())),
+                )
             .HardBreak => pass
             other =>
                 styled := " ${rendered_text(&other, marker)} "
@@ -352,21 +367,39 @@ pub struct TableBuf:
     fill_width: bool = false
 
 impl TableBuf:
-    pub fn new(aligns: List[Alignment]) -> TableBuf: TableBuf { aligns: aligns }
+    pub fn new(aligns: List[Alignment]) -> TableBuf:
+        TableBuf { aligns: aligns }
 
     ## A key/value table for frontmatter: one header row, or two columns when vertical.
     pub fn from_pairs(pairs: List[(string, string)], vertical: bool) -> TableBuf:
         style := CellStyle {}
         if vertical:
-            rows := [for (k, v) in pairs => [[Frag.Text(k, style, false)], [Frag.Text(v, style, false)]]]
-            return TableBuf { aligns: [.None, .None], rows: rows, key_column: .Some(0), fill_width: true }
+            rows := [for (k, v) in pairs => [
+                [Frag.Text(k, style, false)],
+                [Frag.Text(v, style, false)],
+            ]]
+            return TableBuf {
+                aligns: [.None, .None],
+                rows: rows,
+                key_column: .Some(0),
+                fill_width: true,
+            }
         header := [for (k, _) in pairs => [Frag.Text(k, style, false)]]
         data_row := [for (_, v) in pairs => [Frag.Text(v, style, false)]]
-        TableBuf { aligns: [for _ in pairs => Alignment.None], rows: [header, data_row], header_count: 1, fill_width: true }
+        TableBuf {
+            aligns: [for _ in pairs => Alignment.None],
+            rows: [header, data_row],
+            header_count: 1,
+            fill_width: true,
+        }
 
     fn prev_ends_without_ws(&self) -> bool:
         match self.current_cell.last():
-            .Some(.Text(s, _, _)) => !s.is_empty() && !s.chars().rev().next().map(fn(c): c.is_whitespace()).unwrap_or(false)
+            .Some(.Text(s, _, _)) =>
+                (
+                    !s.is_empty()
+                    && !s.chars().rev().next().map(fn(c): c.is_whitespace()).unwrap_or(false)
+                )
             .Some(_) => true
             .None => false
 
@@ -376,7 +409,10 @@ impl TableBuf:
                 self.html_buf = .Some((kind, buf + t))
                 return
             .None => pass
-        starts_no_ws := !t.is_empty() && !t.chars().next().map(fn(c): c.is_whitespace()).unwrap_or(false)
+        starts_no_ws := (
+            !t.is_empty()
+            && !t.chars().next().map(fn(c): c.is_whitespace()).unwrap_or(false)
+        )
         adjacent := starts_no_ws && self.prev_ends_without_ws()
         let first = true
         for seg in split_marker_segments(t):
@@ -497,7 +533,15 @@ impl TableBuf:
         else:
             self.style.underline = dec(self.style.underline)
 
-    fn hline(&self, left: string, fill: string, cross: string, right: string, widths: &List[usize], style: Style) -> Line:
+    fn hline(
+        &self,
+        left: string,
+        fill: string,
+        cross: string,
+        right: string,
+        widths: &List[usize],
+        style: Style,
+    ) -> Line:
         let mut spans = [Span::raw(""), Span::styled(left, style)]
         for (i, w) in widths.iter().enumerate():
             spans.push(Span::styled(fill.repeat(w + 2), style))
@@ -563,7 +607,17 @@ impl TableBuf:
                     is_key := self.key_column == .Some(ci)
                     base := if is_hdr || is_key: header else: cell
                     spans.push(Span::raw(" "))
-                    spans.extend(align_cell(&frags, widths[ci], align, base, is_hdr || is_key, theme, marker))
+                    spans.extend(
+                        align_cell(
+                            &frags,
+                            widths[ci],
+                            align,
+                            base,
+                            is_hdr || is_key,
+                            theme,
+                            marker,
+                        ),
+                    )
                     spans.push(Span::raw(" "))
                     spans.push(Span::styled("│", border))
                 out.push(Line::of(spans))

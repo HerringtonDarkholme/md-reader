@@ -36,9 +36,15 @@ fn is_indic_linker(cp: u32) -> bool:
 
 # Consonants of the scripts with a linking virama (GB9c, approximately).
 fn is_indic_consonant(cp: u32) -> bool:
-    ((cp >= 0x0915 && cp <= 0x0939) || (cp >= 0x0958 && cp <= 0x095F) || (cp >= 0x0995 && cp <= 0x09B9)
-        || (cp >= 0x0A95 && cp <= 0x0AB9) || (cp >= 0x0B15 && cp <= 0x0B39) || (cp >= 0x0C15 && cp <= 0x0C39)
-        || (cp >= 0x0D15 && cp <= 0x0D3A))
+    (
+        (cp >= 0x0915 && cp <= 0x0939)
+        || (cp >= 0x0958 && cp <= 0x095F)
+        || (cp >= 0x0995 && cp <= 0x09B9)
+        || (cp >= 0x0A95 && cp <= 0x0AB9)
+        || (cp >= 0x0B15 && cp <= 0x0B39)
+        || (cp >= 0x0C15 && cp <= 0x0C39)
+        || (cp >= 0x0D15 && cp <= 0x0D3A)
+    )
 
 # 0 base, 1 extend-like, 2 extended pictographic, 3 regional indicator
 fn gclass(cp: u32) -> u8:

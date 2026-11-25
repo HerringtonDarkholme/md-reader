@@ -1,8 +1,7 @@
 ## leaf (hd port): render Markdown to the terminal, as `leaf --inline` does.
 
-use pkg.highlight.resolve_language
-use pkg.markdown.{Options, render, toc_lines}
-use pkg.style.{Format, Line, is_blank_line, write_line}
+use pkg.app.render_inline
+use pkg.style.Format
 use pkg.theme.{AppTheme, default_preset, parse_preset, preset_theme}
 use std.cli.{Arg, ArgParser, Args, Parsed}
 use std.console.{ConsoleInput, eprintln, print, read_all}
@@ -10,11 +9,12 @@ use std.fs.{FsRead, read_text}
 use std.host.{Env, env}
 use std.path.Path
 use std.process.ExitCode
-use std.text.StringBuilder
 
-fn VERSION() -> string: "1.28.3-hd"
+fn VERSION() -> string:
+    "1.28.3-hd"
 
-fn MIN_WIDTH() -> usize: 20
+fn MIN_WIDTH() -> usize:
+    20
 
 ## Output format choice, as Leaf's inline spec.
 @derive(Eq, Debug)
@@ -42,7 +42,8 @@ fn all_digits(s: string) -> bool:
     true
 
 fn parse_width(s: string) -> Result[usize, string]:
-    let .Ok(w) = s.parse::[usize]() else: return .Err("Invalid width: $s")
+    let .Ok(w) = s.parse::[usize]() else:
+        return .Err("Invalid width: $s")
     if w == 0:
         return .Err("Width must be a positive integer")
     .Ok(if w < MIN_WIDTH(): MIN_WIDTH() else: w)
@@ -78,13 +79,39 @@ fn apply_inline_spec(cli: &mut Cli, value: string) -> Result[void, string]:
     .Ok(())
 
 fn parser() -> *mut ArgParser:
-    ArgParser::new("leaf", about="Render Markdown to standard output (the hd port of `leaf --inline`)")
-        .arg(Arg { name: "file", kind: .Positional, help: "the Markdown file; standard input when absent or `-`" })
-        .arg(Arg { name: "theme", help: "color theme preset: arctic, forest, ocean, solarized-dark" })
+    ArgParser::new(
+        "leaf",
+        about="Render Markdown to standard output (the hd port of `leaf --inline`)",
+    )
+        .arg(
+            Arg {
+                name: "file",
+                kind: .Positional,
+                help: "the Markdown file; standard input when absent or `-`",
+            },
+        )
+        .arg(
+            Arg {
+                name: "theme",
+                help: "color theme preset: arctic, forest, ocean, solarized-dark",
+            },
+        )
         .arg(Arg { name: "inline", help: "output format and width: [ansi|plain][:<width>]" })
         .arg(Arg { name: "width", help: "maximum content width (min: 20)" })
-        .arg(Arg { name: "toc", kind: .Flag, help: "print the table of contents instead of the document" })
-        .arg(Arg { name: "no-code-line-numbers", kind: .Flag, help: "hide line numbers in code blocks" })
+        .arg(
+            Arg {
+                name: "toc",
+                kind: .Flag,
+                help: "print the table of contents instead of the document",
+            },
+        )
+        .arg(
+            Arg {
+                name: "no-code-line-numbers",
+                kind: .Flag,
+                help: "hide line numbers in code blocks",
+            },
+        )
         .arg(Arg { name: "version", kind: .Flag, short: 'V', help: "print the version" })
 
 ## Turn parsed arguments into options. Leaf's `--inline FILE` (no spec) still works:
@@ -108,14 +135,6 @@ fn cli_from(parsed: Parsed) -> Result[Cli, string]:
         .None => pass
     .Ok(cli)
 
-fn is_markdown_extension(ext: string) -> bool:
-    match ext.lower():
-        "md" => true
-        "markdown" => true
-        "mdown" => true
-        "mkd" => true
-        _ => false
-
 fn resolve_theme(name: string?, env_theme: string?) -> Result[AppTheme, string]:
     match name:
         .Some(n) =>
@@ -133,25 +152,9 @@ fn resolve_theme(name: string?, env_theme: string?) -> Result[AppTheme, string]:
 
 fn non_empty(v: string?) -> string?:
     match v:
-        .Some(s) => if s.is_empty(): .None else: .Some(s)
+        .Some(s) =>
+            if s.is_empty(): .None else: .Some(s)
         .None => .None
-
-## Render `src` to the text Leaf's inline writer prints.
-pub fn render_inline(src: string, ext: string, theme: AppTheme, width: usize, format: Format, code_line_numbers: bool, toc: bool = false) -> string:
-    let source = src
-    let file_mode = false
-    if !ext.is_empty() && !is_markdown_extension(ext) && resolve_language(ext).is_some():
-        source = "````$ext\n$src\n````"
-        file_mode = true
-    opts := Options { width: width, theme: theme.markdown, syntax_theme: theme.syntax_theme_name, code_line_numbers: code_line_numbers, file_mode: file_mode }
-    rendered := render(source, opts)
-    let mut lines = if toc: toc_lines(&rendered.toc, &theme.markdown, width) else: rendered.lines
-    while lines.len() > 0 && is_blank_line(&lines[lines.len() - 1]):
-        _ := lines.pop()
-    out := StringBuilder::new()
-    for line in lines:
-        write_line(out, &line, format, width)
-    out.build()
 
 pub fn main!() -> ExitCode $ Args + Console + ConsoleInput + FsRead + Env:
     parsed := match parser().parse_args():
@@ -192,7 +195,8 @@ pub fn main!() -> ExitCode $ Args + Console + ConsoleInput + FsRead + Env:
     format := match cli.format:
         .Ansi => Format.Ansi
         .Plain => Format.Plain
-        .Auto => if no_color: Format.Plain else: Format.Ansi
+        .Auto =>
+            if no_color: Format.Plain else: Format.Ansi
     print(render_inline(src, ext, theme, width, format, cli.code_line_numbers, toc=cli.toc))
     ExitCode(0)
 
@@ -203,7 +207,10 @@ tests:
             .Err(error) => .Err("$error")
 
     it("parses inline specs like Leaf"):
-        assert_equal(cli_of(["--inline", "plain:40", "a.md"]).map(fn(c): (c.format, c.width, c.file)), .Ok((FormatChoice.Plain, .Some(40), .Some("a.md"))))
+        assert_equal(
+            cli_of(["--inline", "plain:40", "a.md"]).map(fn(c): (c.format, c.width, c.file)),
+            .Ok((FormatChoice.Plain, .Some(40), .Some("a.md"))),
+        )
         assert_equal(cli_of(["--inline", "a.md"]).map(fn(c): c.file), .Ok(.Some("a.md")))
         assert_equal(cli_of(["--width", "5"]).map(fn(c): c.width), .Ok(.Some(20)))
         assert(cli_of(["--bogus"]).is_err())

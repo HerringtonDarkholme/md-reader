@@ -9,8 +9,26 @@ use pkg.style.{BOLD, Color, ITALIC, Line, Span, Style, UNDERLINED}
 use pkg.theme.MarkdownTheme
 use pkg.width.{display_width, expand_tabs, truncate_display_width}
 use std.text.StringBuilder
-use self.inline.{HtmlKind, HtmlTag, InlineState, dec, inc, inline_code_span, inline_text_style, mark_span, normalize_html_tag, push_marker_spans}
-use self.prep.{TocEntry, extract_frontmatter, is_vertical, normalize_code_fences, normalize_toc, split_inclusive}
+use self.inline.{
+    HtmlKind,
+    HtmlTag,
+    InlineState,
+    dec,
+    inc,
+    inline_code_span,
+    inline_text_style,
+    mark_span,
+    normalize_html_tag,
+    push_marker_spans,
+}
+use self.prep.{
+    TocEntry,
+    extract_frontmatter,
+    is_vertical,
+    normalize_code_fences,
+    normalize_toc,
+    split_inclusive,
+}
 use self.tables.TableBuf
 use self.wrap.{push_wrapped_code_lines, push_wrapped_prefixed_lines, spans_width}
 
@@ -86,7 +104,8 @@ fn superscript(n: usize) -> string:
         out.push_char(latex.to_superscript(c))
     out.build()
 
-fn plain(line: &Line) -> string: line.plain()
+fn plain(line: &Line) -> string:
+    line.plain()
 
 fn is_bq_blank(text: string) -> bool:
     if text.is_empty():
@@ -118,14 +137,16 @@ fn alert_color(kind: BlockQuoteKind, theme: &MarkdownTheme) -> Color:
         .Warning => theme.alert_warning
         .Caution => theme.alert_caution
 
-fn digits(n: usize) -> usize: "$n".len()
+fn digits(n: usize) -> usize:
+    "$n".len()
 
 fn right(text: string, width: usize) -> string:
     w := display_width(text)
     if w >= width: text else: " ".repeat(width - w) + text
 
 impl Renderer:
-    fn theme(&self) -> MarkdownTheme: self.opts.theme
+    fn theme(&self) -> MarkdownTheme:
+        self.opts.theme
 
     # ---- prefixes ----
 
@@ -161,15 +182,16 @@ impl Renderer:
             let (marker, style) = match item.checkbox:
                 .Some(true) => ("☑ ", Style::fg(theme.task_checked))
                 .Some(false) => ("☐ ", Style::fg(theme.task_unchecked))
-                .None => match kind:
-                    .Unordered =>
-                        if d == 1:
-                            ("• ", Style::fg(theme.list_level_1))
-                        else if d == 2:
-                            ("◦ ", Style::fg(theme.list_level_2))
-                        else:
-                            ("▸ ", Style::fg(theme.list_level_3))
-                    .Ordered(n) => ("$n. ", Style::fg(theme.ordered_list))
+                .None =>
+                    match kind:
+                        .Unordered =>
+                            if d == 1:
+                                ("• ", Style::fg(theme.list_level_1))
+                            else if d == 2:
+                                ("◦ ", Style::fg(theme.list_level_2))
+                            else:
+                                ("▸ ", Style::fg(theme.list_level_3))
+                        .Ordered(n) => ("$n. ", Style::fg(theme.ordered_list))
             self.doc.item_stack[idx].continuation_indent = 2 * dm1 + display_width(marker)
             self.doc.item_stack[idx].marker_emitted = true
             prefix.push(Span::styled(marker, style))
@@ -288,7 +310,10 @@ impl Renderer:
             let style = heading_style
             if span.style.bg.is_some():
                 style = Style { ...style, fg: span.style.fg, bg: span.style.bg, sub: modifier }
-            else if span.style.fg == .Some(theme.link_text) || span.style.fg == .Some(theme.link_icon):
+            else if (
+                span.style.fg == .Some(theme.link_text)
+                || span.style.fg == .Some(theme.link_icon)
+            ):
                 style = Style { ...style, fg: span.style.fg }
             styled.push(Span::styled(span.content, style))
         self.doc.lines.push(Line::of(styled))
@@ -296,14 +321,22 @@ impl Renderer:
         rw := rule_width(self.opts.width)
         n := if tw < rw: tw else: rw
         if level == 1:
-            self.doc.lines.push(Line::of([Span::styled("═".repeat(n), Style::fg(theme.heading_underline))]))
+            self.doc.lines.push(
+                Line::of([Span::styled("═".repeat(n), Style::fg(theme.heading_underline))]),
+            )
         else if level == 2:
-            self.doc.lines.push(Line::of([Span::styled("─".repeat(n), Style::fg(theme.heading_underline))]))
+            self.doc.lines.push(
+                Line::of([Span::styled("─".repeat(n), Style::fg(theme.heading_underline))]),
+            )
         self.doc.in_heading = .None
 
     fn push_rule(&mut self) -> void:
         theme := self.theme()
-        self.doc.lines.push(Line::of([Span::styled("─".repeat(rule_width(self.opts.width)), Style::fg(theme.rule))]))
+        self.doc.lines.push(
+            Line::of(
+                [Span::styled("─".repeat(rule_width(self.opts.width)), Style::fg(theme.rule))],
+            ),
+        )
         self.doc.lines.push(Line::empty())
 
     # ---- code-like blocks ----
@@ -357,7 +390,16 @@ impl Renderer:
         self.push_frame(prefix, label, rows, inner, show, digit_width, .None)
 
     ## A framed block: header with a label, gutter, wrapped rows and footer.
-    fn push_frame(&mut self, prefix: List[Span], label: string, rows: List[List[Span]], inner: usize, show: bool, digit_width: usize, center_pad: string?) -> void:
+    fn push_frame(
+        &mut self,
+        prefix: List[Span],
+        label: string,
+        rows: List[List[Span]],
+        inner: usize,
+        show: bool,
+        digit_width: usize,
+        center_pad: string?,
+    ) -> void:
         theme := self.theme()
         frame := Style::fg(theme.code_frame)
         gutter_style := Style::fg(theme.code_gutter)
@@ -365,7 +407,16 @@ impl Renderer:
         content_width := if inner > gutter_width + 1: inner - gutter_width - 1 else: 0
         header_width := display_width(label) + 3
         top := "─".repeat(if inner > header_width: inner - header_width else: 0)
-        self.doc.lines.push(Line::of([prefix..., Span::styled("┌─ ", frame), Span::styled("$label ", Style::fg(theme.code_label)), Span::styled("$top┐", frame)]))
+        self.doc.lines.push(
+            Line::of(
+                [
+                    prefix...,
+                    Span::styled("┌─ ", frame),
+                    Span::styled("$label ", Style::fg(theme.code_label)),
+                    Span::styled("$top┐", frame),
+                ],
+            ),
+        )
         for (i, row) in rows.iter().enumerate():
             let (first_gutter, cont_gutter) = if show:
                 ("│${right("${i + 1}", digit_width)}│", "│${" ".repeat(digit_width)}│")
@@ -379,7 +430,14 @@ impl Renderer:
                 .None => pass
             first := [prefix..., Span::styled(first_gutter, gutter_style)]
             cont := [prefix..., Span::styled(cont_gutter, gutter_style)]
-            push_wrapped_code_lines(&mut self.doc.lines, content, first, cont, gutter_style, content_width)
+            push_wrapped_code_lines(
+                &mut self.doc.lines,
+                content,
+                first,
+                cont,
+                gutter_style,
+                content_width,
+            )
         footer := if show:
             rest := if inner > gutter_width - 1: inner - (gutter_width - 1) else: 0
             "└${"─".repeat(gutter_width - 2)}┴${"─".repeat(rest)}┘"
@@ -388,7 +446,15 @@ impl Renderer:
         self.doc.lines.push(Line::of([prefix..., Span::styled(footer, frame)]))
 
     ## LaTeX and Mermaid blocks: framed, sized to their content.
-    fn push_special_block(&mut self, prefix: List[Span], label: string, content: List[string], show: bool, center: bool, styles: List[List[Span]]) -> void:
+    fn push_special_block(
+        &mut self,
+        prefix: List[Span],
+        label: string,
+        content: List[string],
+        show: bool,
+        center: bool,
+        styles: List[List[Span]],
+    ) -> void:
         prefix_width := spans_width(&prefix)
         available := if self.opts.width > prefix_width: self.opts.width - prefix_width else: 0
         total := if content.len() > 1: content.len() else: 1
@@ -412,7 +478,10 @@ impl Renderer:
         if inner > max_inner:
             inner = max_inner
         content_width := if inner > gutter_width + 1: inner - gutter_width - 1 else: 0
-        pad := if center: " ".repeat((if content_width > max_text: content_width - max_text else: 0) / 2) else: ""
+        pad := if center:
+            " ".repeat((if content_width > max_text: content_width - max_text else: 0) / 2)
+        else:
+            ""
         self.push_frame(prefix, label, styles, inner, show, digit_width, .Some(pad))
 
     fn push_latex_block(&mut self, content: string) -> void:
@@ -440,12 +509,21 @@ impl Renderer:
         match mermaid.render(content, max_w):
             .Some(rendered) =>
                 lines := rendered.lines()
-                styles := [for line in lines => [Span::styled(line, Style::fg(theme.mermaid_block_fg))]]
+                styles := [for line in lines => [
+                    Span::styled(line, Style::fg(theme.mermaid_block_fg)),
+                ]]
                 self.push_special_block(prefix, "mermaid", lines, false, true, styles)
             .None =>
                 lines := content.lines()
                 styles := [for line in lines => mermaid.colorize_line(line, &theme)]
-                self.push_special_block(prefix, "mermaid", lines, self.opts.code_line_numbers, false, styles)
+                self.push_special_block(
+                    prefix,
+                    "mermaid",
+                    lines,
+                    self.opts.code_line_numbers,
+                    false,
+                    styles,
+                )
 
     # ---- footnotes ----
 
@@ -467,7 +545,8 @@ impl Renderer:
 
     fn finish_definition(&mut self) -> void:
         captured := self.doc.lines
-        let .Some(saved) = self.notes.saved.pop() else: return
+        let .Some(saved) = self.notes.saved.pop() else:
+            return
         self.doc = saved
         match self.notes.active_label:
             .Some(label) => self.notes.definitions[label] = captured
@@ -491,10 +570,15 @@ impl Renderer:
             ordered.push((label, next))
             next += 1
         self.push_rule()
-        self.doc.lines.push(Line::of([Span::styled("Notes", Style::fg(theme.footnote_ref).add_mod(BOLD()))]))
-        self.doc.lines.push(Line::of([Span::styled("─".repeat(5), Style::fg(theme.heading_underline))]))
+        self.doc.lines.push(
+            Line::of([Span::styled("Notes", Style::fg(theme.footnote_ref).add_mod(BOLD()))]),
+        )
+        self.doc.lines.push(
+            Line::of([Span::styled("─".repeat(5), Style::fg(theme.heading_underline))]),
+        )
         for (label, number) in ordered:
-            let .Some(found) = self.notes.definitions.remove(label) else: continue
+            let .Some(found) = self.notes.definitions.remove(label) else:
+                continue
             let mut def_lines = found
             while def_lines.len() > 0 && is_empty_line(&def_lines[def_lines.len() - 1]):
                 _ := def_lines.pop()
@@ -502,21 +586,37 @@ impl Renderer:
             indent := " ".repeat(display_width(prefix_text))
             let first = true
             for def_line in def_lines:
-                body := [for s in def_line.spans => if s.style.fg == .Some(theme.text): Span { ...s, style: Style { ...s.style, fg: .Some(theme.footnote_text) } } else: s]
+                body := [for s in def_line.spans => if s.style.fg == .Some(theme.text):
+                    Span { ...s, style: Style { ...s.style, fg: .Some(theme.footnote_text) } }
+                else:
+                    s]
                 if first:
                     first = false
-                    push_wrapped_prefixed_lines(&mut self.doc.lines, body, [Span::styled(prefix_text, Style::fg(theme.footnote_ref))], [Span::raw(indent)], width)
+                    push_wrapped_prefixed_lines(
+                        &mut self.doc.lines,
+                        body,
+                        [Span::styled(prefix_text, Style::fg(theme.footnote_ref))],
+                        [Span::raw(indent)],
+                        width,
+                    )
                 else if body.is_empty():
                     self.doc.lines.push(Line::empty())
                 else:
-                    push_wrapped_prefixed_lines(&mut self.doc.lines, body, [Span::raw(indent)], [Span::raw(indent)], width)
+                    push_wrapped_prefixed_lines(
+                        &mut self.doc.lines,
+                        body,
+                        [Span::raw(indent)],
+                        [Span::raw(indent)],
+                        width,
+                    )
         self.doc.lines.push(Line::empty())
 
     # ---- tables ----
 
     ## Feed an event to the open table; false when no table is open.
     fn table_event(&mut self, ev: &Event) -> bool:
-        let .Some(found) = self.doc.table else: return false
+        let .Some(found) = self.doc.table else:
+            return false
         let mut tb = found
         let done = false
         match *ev:
@@ -672,7 +772,10 @@ impl Renderer:
                 self.close_inline_block()
                 self.flush_wrapped_spans()
                 gap := if self.doc.bq_depth > 0:
-                    if !self.doc.item_stack.is_empty(): self.list_item_prefix(self.doc.bq_color) else: self.block_prefix(self.doc.bq_depth, self.doc.bq_color)
+                    if !self.doc.item_stack.is_empty():
+                        self.list_item_prefix(self.doc.bq_color)
+                    else:
+                        self.block_prefix(self.doc.bq_depth, self.doc.bq_color)
                 else:
                     [Span::raw("")]
                 self.doc.lines.push(Line::of(gap))
@@ -709,9 +812,16 @@ impl Renderer:
                 for line in split_inclusive(between):
                     if line.ends_with("\n"):
                         content := line.slice(0, line.len() - 1).trim_start()
-                        if content.starts_with(">") && content.slice(1, content.len()).trim().is_empty():
+                        if (
+                            content.starts_with(">")
+                            && content.slice(1, content.len()).trim().is_empty()
+                        ):
                             gap = true
-                if self.doc.last_block == .Paragraph && (!self.doc.item_stack.is_empty() || self.doc.bq_depth > 0) && !gap:
+                if (
+                    self.doc.last_block == .Paragraph
+                    && (!self.doc.item_stack.is_empty() || self.doc.bq_depth > 0)
+                    && !gap
+                ):
                     self.trim_paragraph_gap()
                 self.doc.bq_depth += 1
                 match kind:
@@ -751,7 +861,8 @@ impl Renderer:
                 if self.doc.list_stack.is_empty():
                     self.doc.lines.push(Line::empty())
                 self.doc.last_block = .Other
-            .Start(.Item) => self.doc.item_stack.push(ItemState { opened_at_bq_depth: self.doc.bq_depth })
+            .Start(.Item) =>
+                self.doc.item_stack.push(ItemState { opened_at_bq_depth: self.doc.bq_depth })
             .End(.Item) =>
                 self.close_inline_block()
                 self.flush_list_item_spans()
@@ -776,7 +887,12 @@ impl Renderer:
                 if !self.doc.in_code:
                     self.html_event(raw)
             .InlineMath(text) =>
-                self.doc.spans.push(Span::styled(" ${latex.to_unicode(text)} ", Style::fg(theme.latex_inline_fg).with_bg(theme.latex_inline_bg)))
+                self.doc.spans.push(
+                    Span::styled(
+                        " ${latex.to_unicode(text)} ",
+                        Style::fg(theme.latex_inline_fg).with_bg(theme.latex_inline_bg),
+                    ),
+                )
             .DisplayMath(text) =>
                 if !self.doc.spans.is_empty():
                     self.doc.lines.push(Line::of(self.take_spans()))
@@ -818,7 +934,10 @@ pub fn render(src: string, opts: Options) -> Rendered:
     match pairs:
         .Some(kv) =>
             theme := opts.theme
-            r.doc.lines.extend(TableBuf::from_pairs(kv, is_vertical(&kv)).render(opts.width, &theme, opts.link_marker))
+            r.doc.lines.extend(
+                TableBuf::from_pairs(kv, is_vertical(&kv))
+                    .render(opts.width, &theme, opts.link_marker),
+            )
         .None => pass
     r.run(normalize_code_fences(body))
     Rendered { lines: r.doc.lines, toc: normalize_toc(r.doc.toc) }
@@ -826,16 +945,42 @@ pub fn render(src: string, opts: Options) -> Rendered:
 ## The outline as lines, shaped like Leaf's sidebar: numbered root headings
 ## and bulleted sub-headings; deeper levels are left out.
 pub fn toc_lines(toc: &List[TocEntry], theme: &MarkdownTheme, width: usize) -> List[Line]:
-    let mut out: List[Line] = [Line::of([Span::styled("TABLE OF CONTENTS", Style::fg(theme.heading_1).add_mod(BOLD()))])]
-    let .Some((root, sub)) = toc_levels(toc) else: return out
+    let mut out: List[Line] = [
+        Line::of([Span::styled("TABLE OF CONTENTS", Style::fg(theme.heading_1).add_mod(BOLD()))]),
+    ]
+    let .Some((root, sub)) = toc_levels(toc) else:
+        return out
     let index = 0
     for entry in toc:
         if entry.level == root:
             index += 1
             number := if index < 10: "0$index" else: "$index"
             avail := if width > 3: width - 3 else: 1
-            out.push(Line::of([Span::styled(number, Style::fg(theme.ordered_list).add_mod(BOLD())), Span::raw(" "), Span::styled(truncate_display_width(entry.title, avail), Style::fg(theme.text).add_mod(BOLD()))]))
+            out.push(
+                Line::of(
+                    [
+                        Span::styled(number, Style::fg(theme.ordered_list).add_mod(BOLD())),
+                        Span::raw(" "),
+                        Span::styled(
+                            truncate_display_width(entry.title, avail),
+                            Style::fg(theme.text).add_mod(BOLD()),
+                        ),
+                    ],
+                ),
+            )
         else if sub == .Some(entry.level):
             avail := if width > 5: width - 5 else: 1
-            out.push(Line::of([Span::raw("   "), Span::styled("•", Style::fg(theme.list_level_2)), Span::raw(" "), Span::styled(truncate_display_width(entry.title, avail), Style::fg(theme.text))]))
+            out.push(
+                Line::of(
+                    [
+                        Span::raw("   "),
+                        Span::styled("•", Style::fg(theme.list_level_2)),
+                        Span::raw(" "),
+                        Span::styled(
+                            truncate_display_width(entry.title, avail),
+                            Style::fg(theme.text),
+                        ),
+                    ],
+                ),
+            )
     out

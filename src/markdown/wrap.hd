@@ -53,7 +53,10 @@ impl Wrapper:
         let chunk_text = ""
         let chunk_width = 0
         for (cluster, cw) in clusters(token):
-            overflow := if self.started: self.width + chunk_width + cw > self.max else: chunk_width + cw > self.max
+            overflow := if self.started:
+                self.width + chunk_width + cw > self.max
+            else:
+                chunk_width + cw > self.max
             if overflow:
                 if !chunk_text.is_empty():
                     self.current.push(Span::styled(chunk_text, style))
@@ -70,7 +73,13 @@ impl Wrapper:
 
 ## Wrap `body` to `render_width`, starting the first line with `first_prefix`
 ## and each later line with `continuation_prefix`.
-pub fn push_wrapped_prefixed_lines(lines: &mut List[Line], body: List[Span], first_prefix: List[Span], continuation_prefix: List[Span], render_width: usize) -> void:
+pub fn push_wrapped_prefixed_lines(
+    lines: &mut List[Line],
+    body: List[Span],
+    first_prefix: List[Span],
+    continuation_prefix: List[Span],
+    render_width: usize,
+) -> void:
     if body.is_empty():
         return
     fpw := spans_width(&first_prefix)
@@ -107,7 +116,14 @@ pub fn push_wrapped_prefixed_lines(lines: &mut List[Line], body: List[Span], fir
     lines.extend(w.out)
 
 ## Wrap one code line inside a frame: `│ text…  │`, breaking at any cluster.
-pub fn push_wrapped_code_lines(lines: &mut List[Line], content: List[Span], first_prefix: List[Span], continuation_prefix: List[Span], suffix_style: Style, available: usize) -> void:
+pub fn push_wrapped_code_lines(
+    lines: &mut List[Line],
+    content: List[Span],
+    first_prefix: List[Span],
+    continuation_prefix: List[Span],
+    suffix_style: Style,
+    available: usize,
+) -> void:
     let mut cells: List[(string, usize, Style)] = []
     for span in content:
         for (cluster, cw) in clusters(span.content):

@@ -102,7 +102,11 @@ pub fn normalize_html_tag(raw: string) -> (HtmlTag, bool)?:
     .Some((tag, is_open))
 
 ## The style of plain text given the current inline state.
-pub fn inline_text_style(theme: &MarkdownTheme, blockquote_depth: usize, inline: &InlineState) -> Style:
+pub fn inline_text_style(
+    theme: &MarkdownTheme,
+    blockquote_depth: usize,
+    inline: &InlineState,
+) -> Style:
     let style = if inline.link:
         let s = Style::fg(theme.link_text).add_mod(UNDERLINED())
         if blockquote_depth > 0: s.add_mod(ITALIC()) else: s
@@ -128,17 +132,24 @@ pub enum Segment:
     Mark(text: string)
 
 fn valid_mark_content(content: string) -> bool:
-    !content.is_empty() && !content.contains("\n") && !content.starts_with(" ") && !content.ends_with(" ")
+    (
+        !content.is_empty()
+        && !content.contains("\n")
+        && !content.starts_with(" ")
+        && !content.ends_with(" ")
+    )
 
 # The first `==x==` whose content is valid: (open position, content length).
 fn find_mark(text: string) -> (usize, usize)?:
     let from = 0
     while from <= text.len():
         rest := text.slice(from, text.len())
-        let .Some(rel) = rest.find("==") else: return .None
+        let .Some(rel) = rest.find("==") else:
+            return .None
         open := from + rel
         after := open + 2
-        let .Some(close) = text.slice(after, text.len()).find("==") else: return .None
+        let .Some(close) = text.slice(after, text.len()).find("==") else:
+            return .None
         if valid_mark_content(text.slice(after, after + close)):
             return .Some((open, close))
         from = open + 2
@@ -159,7 +170,12 @@ pub fn split_marker_segments(text: string) -> List[Segment]:
     out
 
 ## Plain text spans with `==marked==` pieces highlighted.
-pub fn push_marker_spans(spans: &mut List[Span], text: string, fallback: Style, theme: &MarkdownTheme) -> void:
+pub fn push_marker_spans(
+    spans: &mut List[Span],
+    text: string,
+    fallback: Style,
+    theme: &MarkdownTheme,
+) -> void:
     for seg in split_marker_segments(text):
         match seg:
             .Text(t) => spans.push(Span::styled(t, fallback))
@@ -167,8 +183,14 @@ pub fn push_marker_spans(spans: &mut List[Span], text: string, fallback: Style, 
 
 tests:
     it("splits marks like Leaf"):
-        assert_equal(split_marker_segments("x == y and ==marked== end"), [Segment.Text("x == y and "), Segment.Mark("marked"), Segment.Text(" end")])
-        assert_equal(split_marker_segments("==one== ==two=="), [Segment.Mark("one"), Segment.Text(" "), Segment.Mark("two")])
+        assert_equal(
+            split_marker_segments("x == y and ==marked== end"),
+            [Segment.Text("x == y and "), Segment.Mark("marked"), Segment.Text(" end")],
+        )
+        assert_equal(
+            split_marker_segments("==one== ==two=="),
+            [Segment.Mark("one"), Segment.Text(" "), Segment.Mark("two")],
+        )
         assert_equal(split_marker_segments("== text =="), [Segment.Text("== text ==")])
         assert_equal(split_marker_segments("===="), [Segment.Text("====")])
 

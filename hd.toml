@@ -10,3 +10,4 @@ Env = true
 
 [dev-capabilities]
 Process = true
+FsRead = true

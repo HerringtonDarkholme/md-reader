@@ -1,0 +1,46 @@
+## The inline pipeline shared by `main` and the tests: source in, printed text out.
+
+use pkg.highlight.resolve_language
+use pkg.markdown.{Options, render, toc_lines}
+use pkg.style.{Format, is_blank_line, write_line}
+use pkg.theme.AppTheme
+use std.text.StringBuilder
+
+pub fn is_markdown_extension(ext: string) -> bool:
+    match ext.lower():
+        "md" => true
+        "markdown" => true
+        "mdown" => true
+        "mkd" => true
+        _ => false
+
+## Render `src` to the text Leaf's inline writer prints.
+pub fn render_inline(
+    src: string,
+    ext: string,
+    theme: AppTheme,
+    width: usize,
+    format: Format,
+    code_line_numbers: bool,
+    toc: bool = false,
+) -> string:
+    let source = src
+    let file_mode = false
+    if !ext.is_empty() && !is_markdown_extension(ext) && resolve_language(ext).is_some():
+        source = "````$ext\n$src\n````"
+        file_mode = true
+    opts := Options {
+        width: width,
+        theme: theme.markdown,
+        syntax_theme: theme.syntax_theme_name,
+        code_line_numbers: code_line_numbers,
+        file_mode: file_mode,
+    }
+    rendered := render(source, opts)
+    let mut lines = if toc: toc_lines(&rendered.toc, &theme.markdown, width) else: rendered.lines
+    while lines.len() > 0 && is_blank_line(&lines[lines.len() - 1]):
+        _ := lines.pop()
+    out := StringBuilder::new()
+    for line in lines:
+        write_line(out, &line, format, width)
+    out.build()
