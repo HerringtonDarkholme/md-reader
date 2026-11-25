@@ -1,0 +1,695 @@
+## HTML and CSS, after Sublime's syntaxes as syntect ships them.
+
+use super.common.{Cur, LexState, Tok, in_list, is_digit, is_ident, is_space, tok, under}
+
+STRUCTURE_TAGS := ["html", "head", "body"]
+BLOCK_TAGS := [
+    "address",
+    "blockquote",
+    "dd",
+    "div",
+    "section",
+    "article",
+    "aside",
+    "header",
+    "footer",
+    "nav",
+    "menu",
+    "dl",
+    "dt",
+    "fieldset",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "iframe",
+    "noframes",
+    "object",
+    "ol",
+    "p",
+    "ul",
+    "applet",
+    "center",
+    "dir",
+    "hr",
+    "pre",
+    "table",
+    "tbody",
+    "td",
+    "th",
+    "thead",
+    "tfoot",
+    "tr",
+    "li",
+    "main",
+    "figure",
+    "figcaption",
+    "details",
+    "summary",
+    "caption",
+    "colgroup",
+    "col",
+    "legend",
+    "dialog",
+]
+INLINE_TAGS := [
+    "abbr",
+    "acronym",
+    "area",
+    "b",
+    "base",
+    "basefont",
+    "bdo",
+    "big",
+    "br",
+    "button",
+    "cite",
+    "code",
+    "del",
+    "dfn",
+    "em",
+    "font",
+    "i",
+    "img",
+    "input",
+    "ins",
+    "isindex",
+    "kbd",
+    "label",
+    "map",
+    "meta",
+    "link",
+    "noscript",
+    "optgroup",
+    "option",
+    "param",
+    "q",
+    "s",
+    "samp",
+    "select",
+    "small",
+    "span",
+    "strike",
+    "strong",
+    "sub",
+    "sup",
+    "textarea",
+    "title",
+    "tt",
+    "u",
+    "var",
+    "mark",
+    "time",
+    "video",
+    "audio",
+    "source",
+    "canvas",
+    "svg",
+    "picture",
+    "template",
+    "slot",
+    "nav",
+    "data",
+    "output",
+    "progress",
+    "meter",
+    "wbr",
+    "track",
+    "embed",
+]
+
+fn tag_family(name: string) -> (string, string):
+    lower := name.lower()
+    if lower == "a":
+        return ("meta.tag.inline.a.html", "entity.name.tag.inline.a.html")
+    if in_list(lower, &STRUCTURE_TAGS):
+        return ("meta.tag.structure.any.html", "entity.name.tag.structure.any.html")
+    if in_list(lower, &BLOCK_TAGS):
+        return ("meta.tag.block.any.html", "entity.name.tag.block.any.html")
+    if in_list(lower, &INLINE_TAGS):
+        return ("meta.tag.inline.any.html", "entity.name.tag.inline.any.html")
+    if lower == "script":
+        return ("meta.tag.script.begin.html", "entity.name.tag.script.html")
+    if lower == "style":
+        return ("meta.tag.style.begin.html", "entity.name.tag.style.html")
+    ("meta.tag.other.html", "entity.name.tag.other.html")
+
+fn html_comment_rest(cur: &mut Cur, out: &mut List[Tok]) -> bool:
+    start := cur.pos
+    while !cur.done():
+        if cur.starts("-->"):
+            tok(out, cur.text(start, cur.pos), ["comment.block.html"])
+            tok(out, cur.take(3), ["comment.block.html", "punctuation.definition.comment.end.html"])
+            return false
+        cur.pos += 1
+    tok(out, cur.text(start, cur.pos), ["comment.block.html"])
+    true
+
+## Attributes and the end of a tag; true when the tag is still open at the line end.
+fn tag_rest(cur: &mut Cur, meta: string, out: &mut List[Tok]) -> bool:
+    while !cur.done():
+        c := cur.peek()
+        if is_space(c):
+            tok(out, cur.spaces(), [meta])
+            continue
+        if c == '>' || cur.starts("/>"):
+            close := if c == '>': cur.take(1) else: cur.take(2)
+            tok(out, close, [meta, "punctuation.definition.tag.end.html"])
+            return false
+        start := cur.pos
+        while (
+            !cur.done()
+            && !is_space(cur.peek())
+            && cur.peek() != '='
+            && cur.peek() != '>'
+            && !cur.starts("/>")
+        ):
+            cur.pos += 1
+        if cur.pos == start:
+            cur.pos += 1
+        name := cur.text(start, cur.pos)
+        lower := name.lower()
+        attr := if lower == "class":
+            "meta.attribute-with-value.class.html"
+        else if lower == "id":
+            "meta.attribute-with-value.id.html"
+        else:
+            "meta.attribute-with-value.html"
+        name_scope := if lower == "class":
+            "entity.other.attribute-name.class.html"
+        else if lower == "id":
+            "entity.other.attribute-name.id.html"
+        else:
+            "entity.other.attribute-name.html"
+        tok(out, name, [meta, attr, name_scope])
+        if cur.peek() != '=':
+            continue
+        tok(out, cur.take(1), [meta, attr, "punctuation.separator.key-value.html"])
+        inner := if lower == "class":
+            ["meta.class-name.html"]
+        else if lower == "id":
+            ["meta.toc-list.id.html"]
+        else:
+            []
+        q := cur.peek()
+        if q == '"' || q == '\'':
+            kind := if q == '"': "string.quoted.double.html" else: "string.quoted.single.html"
+            tok(out, cur.take(1), [meta, attr, kind, "punctuation.definition.string.begin.html"])
+            s := cur.pos
+            while !cur.done() && cur.peek() != q:
+                cur.pos += 1
+            tok(out, cur.text(s, cur.pos), under(&[meta, attr, kind], inner))
+            tok(out, cur.take(1), [meta, attr, kind, "punctuation.definition.string.end.html"])
+        else:
+            s := cur.pos
+            while !cur.done() && !is_space(cur.peek()) && cur.peek() != '>':
+                cur.pos += 1
+            tok(out, cur.text(s, cur.pos), under(&[meta, attr, "string.unquoted.html"], inner))
+    true
+
+pub fn lex_html(st: &mut LexState, line: string, out: &mut List[Tok]) -> void:
+    let mut cur = Cur::new(line)
+    if st.mode == "comment":
+        if html_comment_rest(&mut cur, out):
+            return
+        st.mode = ""
+    else if st.mode == "tag":
+        if tag_rest(&mut cur, st.arg, out):
+            return
+        st.mode = ""
+    let text_start = cur.pos
+    while !cur.done():
+        c := cur.peek()
+        if c == '<' || c == '&':
+            tok(out, cur.text(text_start, cur.pos), [])
+        if cur.starts("<!--"):
+            tok(
+                out,
+                cur.take(4),
+                ["comment.block.html", "punctuation.definition.comment.begin.html"],
+            )
+            if html_comment_rest(&mut cur, out):
+                st.mode = "comment"
+                return
+            text_start = cur.pos
+            continue
+        if cur.starts("<!"):
+            tok(out, cur.take(2), ["meta.tag.sgml.html", "punctuation.definition.tag.html"])
+            name := cur.ident()
+            tok(
+                out,
+                name,
+                [
+                    "meta.tag.sgml.html",
+                    "meta.tag.sgml.doctype.html",
+                    "entity.name.tag.doctype.html",
+                ],
+            )
+            s := cur.pos
+            while !cur.done() && cur.peek() != '>':
+                cur.pos += 1
+            tok(out, cur.text(s, cur.pos), ["meta.tag.sgml.html", "meta.tag.sgml.doctype.html"])
+            tok(out, cur.take(1), ["meta.tag.sgml.html", "punctuation.definition.tag.html"])
+            text_start = cur.pos
+            continue
+        if c == '<' && (is_ident(cur.peek(1)) || cur.peek(1) == '/'):
+            open := if cur.peek(1) == '/': cur.take(2) else: cur.take(1)
+            name_start := cur.pos
+            while is_ident(cur.peek()) || cur.peek() == '-' || cur.peek() == ':':
+                cur.pos += 1
+            name := cur.text(name_start, cur.pos)
+            let (meta, entity) = tag_family(name)
+            tok(out, open, [meta, "punctuation.definition.tag.begin.html"])
+            tok(out, name, [meta, entity])
+            if tag_rest(&mut cur, meta, out):
+                st.mode = "tag"
+                st.arg = meta
+                return
+            text_start = cur.pos
+            continue
+        if c == '&':
+            let j = cur.pos + 1
+            while j < cur.chars.len() && (is_ident(cur.chars[j]) || cur.chars[j] == '#'):
+                j += 1
+            if j < cur.chars.len() && cur.chars[j] == ';' && j > cur.pos + 1:
+                tok(
+                    out,
+                    cur.take(1),
+                    ["constant.character.entity.html", "punctuation.definition.entity.html"],
+                )
+                tok(out, cur.take(j - cur.pos), ["constant.character.entity.html"])
+                tok(
+                    out,
+                    cur.take(1),
+                    ["constant.character.entity.html", "punctuation.definition.entity.html"],
+                )
+                text_start = cur.pos
+                continue
+        cur.pos += 1
+    tok(out, cur.text(text_start, cur.pos), [])
+
+# ---- CSS ----
+
+COLOR_NAMES := [
+    "red",
+    "green",
+    "blue",
+    "black",
+    "white",
+    "gray",
+    "grey",
+    "yellow",
+    "orange",
+    "purple",
+    "pink",
+    "brown",
+    "cyan",
+    "magenta",
+    "silver",
+    "maroon",
+    "olive",
+    "lime",
+    "aqua",
+    "teal",
+    "navy",
+    "fuchsia",
+    "transparent",
+]
+PROPERTY_VALUES := [
+    "none",
+    "auto",
+    "inherit",
+    "initial",
+    "unset",
+    "block",
+    "inline",
+    "inline-block",
+    "flex",
+    "grid",
+    "absolute",
+    "relative",
+    "fixed",
+    "static",
+    "sticky",
+    "hidden",
+    "visible",
+    "solid",
+    "dashed",
+    "dotted",
+    "bold",
+    "normal",
+    "italic",
+    "center",
+    "left",
+    "right",
+    "top",
+    "bottom",
+    "pointer",
+    "nowrap",
+    "wrap",
+    "row",
+    "column",
+    "underline",
+    "uppercase",
+    "lowercase",
+    "both",
+    "contain",
+    "cover",
+    "repeat",
+    "no-repeat",
+    "space-between",
+    "space-around",
+    "stretch",
+    "baseline",
+    "middle",
+]
+FONT_NAMES := [
+    "sans-serif",
+    "serif",
+    "monospace",
+    "cursive",
+    "fantasy",
+    "system-ui",
+    "arial",
+    "helvetica",
+    "verdana",
+    "georgia",
+    "courier",
+]
+UNITS := [
+    "px",
+    "em",
+    "rem",
+    "%",
+    "vh",
+    "vw",
+    "pt",
+    "pc",
+    "cm",
+    "mm",
+    "in",
+    "ex",
+    "ch",
+    "deg",
+    "s",
+    "ms",
+    "fr",
+    "vmin",
+    "vmax",
+]
+
+fn css_ident(c: char) -> bool:
+    is_ident(c) || c == '-'
+
+fn css_number(cur: &mut Cur, ctx: &List[string], out: &mut List[Tok]) -> void:
+    start := cur.pos
+    if cur.peek() == '-' || cur.peek() == '+':
+        cur.pos += 1
+    while is_digit(cur.peek()) || cur.peek() == '.':
+        cur.pos += 1
+    tok(out, cur.text(start, cur.pos), under(ctx, ["constant.numeric.css"]))
+    s := cur.pos
+    while css_ident(cur.peek()) || cur.peek() == '%':
+        cur.pos += 1
+    unit := cur.text(s, cur.pos)
+    tok(out, unit, under(ctx, ["constant.numeric.css", "keyword.other.unit.css"]))
+
+## A property value up to `;` or `}`.
+fn css_value(cur: &mut Cur, ctx: &List[string], out: &mut List[Tok]) -> void:
+    value := under(ctx, ["meta.property-value.css"])
+    while !cur.done() && cur.peek() != ';' && cur.peek() != '}':
+        c := cur.peek()
+        if is_space(c):
+            tok(out, cur.spaces(), *ctx)
+            continue
+        if c == '"' || c == '\'':
+            kind := if c == '"': "string.quoted.double.css" else: "string.quoted.single.css"
+            tok(out, cur.take(1), under(&value, [kind, "punctuation.definition.string.begin.css"]))
+            s := cur.pos
+            while !cur.done() && cur.peek() != c:
+                cur.pos += 1
+            tok(out, cur.text(s, cur.pos), under(&value, [kind]))
+            tok(out, cur.take(1), under(&value, [kind, "punctuation.definition.string.end.css"]))
+            continue
+        if c == '#':
+            tok(
+                out,
+                cur.take(1),
+                under(
+                    &value,
+                    ["constant.other.color.rgb-value.css", "punctuation.definition.constant.css"],
+                ),
+            )
+            s := cur.pos
+            while is_ident(cur.peek()):
+                cur.pos += 1
+            tok(out, cur.text(s, cur.pos), under(&value, ["constant.other.color.rgb-value.css"]))
+            continue
+        if is_digit(c) || ((c == '-' || c == '.') && is_digit(cur.peek(1))):
+            css_number(cur, &value, out)
+            continue
+        if c == ',':
+            tok(out, cur.take(1), under(&value, ["punctuation.separator.css"]))
+            continue
+        if c == '!':
+            s := cur.pos
+            cur.pos += 1
+            while css_ident(cur.peek()):
+                cur.pos += 1
+            tok(out, cur.text(s, cur.pos), under(&value, ["keyword.other.important.css"]))
+            continue
+        if css_ident(c):
+            s := cur.pos
+            while css_ident(cur.peek()):
+                cur.pos += 1
+            word := cur.text(s, cur.pos)
+            if cur.peek() == '(':
+                call := under(&value, ["meta.function-call.css"])
+                fn_scope := if in_list(word, &["rgb", "rgba", "hsl", "hsla"]):
+                    "support.function.color.css"
+                else:
+                    "support.function.misc.css"
+                tok(out, word, under(&call, [fn_scope]))
+                group := under(&call, ["meta.group.css"])
+                tok(out, cur.take(1), under(&group, ["punctuation.definition.group.begin.css"]))
+                while !cur.done() && cur.peek() != ')':
+                    d := cur.peek()
+                    if is_digit(d) || ((d == '-' || d == '.') && is_digit(cur.peek(1))):
+                        css_number(cur, &group, out)
+                    else if d == ',':
+                        tok(out, cur.take(1), under(&group, ["punctuation.separator.css"]))
+                    else if is_space(d):
+                        tok(out, cur.spaces(), group)
+                    else:
+                        tok(out, cur.take(1), group)
+                tok(out, cur.take(1), under(&group, ["punctuation.definition.group.end.css"]))
+                continue
+            lower := word.lower()
+            scope := if in_list(lower, &COLOR_NAMES):
+                "support.constant.color.w3c-standard-color-name.css"
+            else if in_list(lower, &FONT_NAMES):
+                "support.constant.font-name.css"
+            else if in_list(lower, &PROPERTY_VALUES):
+                "support.constant.property-value.css"
+            else:
+                ""
+            if scope == "":
+                tok(out, word, value)
+            else:
+                tok(out, word, under(&value, [scope]))
+            continue
+        tok(out, cur.take(1), value)
+
+## Declarations inside `{ }`; returns at `}` (not taken) or the line end.
+fn css_declarations(cur: &mut Cur, out: &mut List[Tok]) -> void:
+    ctx := ["meta.property-list.css"]
+    while !cur.done() && cur.peek() != '}':
+        c := cur.peek()
+        if is_space(c):
+            tok(out, cur.spaces(), ctx)
+            continue
+        if cur.starts("/*"):
+            css_comment(cur, out)
+            continue
+        if c == ';':
+            tok(out, cur.take(1), under(&ctx, ["punctuation.terminator.rule.css"]))
+            continue
+        if css_ident(c):
+            s := cur.pos
+            while css_ident(cur.peek()):
+                cur.pos += 1
+            name := cur.text(s, cur.pos)
+            tok(
+                out,
+                name,
+                under(&ctx, ["meta.property-name.css", "support.type.property-name.css"]),
+            )
+            tok(out, cur.spaces(), ctx)
+            if cur.peek() == ':':
+                tok(out, cur.take(1), under(&ctx, ["punctuation.separator.key-value.css"]))
+                css_value(cur, &ctx, out)
+            continue
+        tok(out, cur.take(1), ctx)
+
+fn css_comment(cur: &mut Cur, out: &mut List[Tok]) -> bool:
+    tok(out, cur.take(2), ["comment.block.css", "punctuation.definition.comment.css"])
+    s := cur.pos
+    while !cur.done():
+        if cur.starts("*/"):
+            tok(out, cur.text(s, cur.pos), ["comment.block.css"])
+            tok(out, cur.take(2), ["comment.block.css", "punctuation.definition.comment.css"])
+            return false
+        cur.pos += 1
+    tok(out, cur.text(s, cur.pos), ["comment.block.css"])
+    true
+
+## A selector up to `{`.
+fn css_selector(cur: &mut Cur, out: &mut List[Tok]) -> void:
+    sel := ["meta.selector.css"]
+    while !cur.done() && cur.peek() != '{':
+        c := cur.peek()
+        if is_space(c):
+            tok(out, cur.spaces(), sel)
+            continue
+        if c == '.' || c == '#':
+            kind := if c == '.':
+                "entity.other.attribute-name.class.css"
+            else:
+                "entity.other.attribute-name.id.css"
+            tok(out, cur.take(1), under(&sel, [kind, "punctuation.definition.entity.css"]))
+            s := cur.pos
+            while css_ident(cur.peek()):
+                cur.pos += 1
+            tok(out, cur.text(s, cur.pos), under(&sel, [kind]))
+            continue
+        if c == ':':
+            colons := if cur.peek(1) == ':': cur.take(2) else: cur.take(1)
+            kind := if colons == "::":
+                "entity.other.pseudo-element.css"
+            else:
+                "entity.other.pseudo-class.css"
+            tok(out, colons, under(&sel, [kind, "punctuation.definition.entity.css"]))
+            s := cur.pos
+            while css_ident(cur.peek()):
+                cur.pos += 1
+            tok(out, cur.text(s, cur.pos), under(&sel, [kind]))
+            continue
+        if c == '>' || c == '+' || c == '~':
+            tok(out, cur.take(1), under(&sel, ["punctuation.separator.combinator.css"]))
+            continue
+        if c == ',':
+            tok(out, cur.take(1), under(&sel, ["punctuation.separator.sequence.css"]))
+            continue
+        if c == '*':
+            tok(out, cur.take(1), under(&sel, ["entity.name.tag.wildcard.css"]))
+            continue
+        if css_ident(c):
+            s := cur.pos
+            while css_ident(cur.peek()):
+                cur.pos += 1
+            tok(out, cur.text(s, cur.pos), under(&sel, ["entity.name.tag.css"]))
+            continue
+        tok(out, cur.take(1), sel)
+
+pub fn lex_css(st: &mut LexState, line: string, out: &mut List[Tok]) -> void:
+    let mut cur = Cur::new(line)
+    if st.mode == "comment":
+        s := cur.pos
+        while !cur.done() && !cur.starts("*/"):
+            cur.pos += 1
+        tok(out, cur.text(s, cur.pos), ["comment.block.css"])
+        if cur.done():
+            return
+        tok(out, cur.take(2), ["comment.block.css", "punctuation.definition.comment.css"])
+        st.mode = ""
+    while !cur.done():
+        c := cur.peek()
+        # inside a rule's declarations, or where a selector may start
+        in_rule := st.depth > st.depths.last().unwrap_or(0)
+        if is_space(c):
+            if in_rule:
+                tok(out, cur.spaces(), ["meta.property-list.css"])
+            else if cur.next_nonspace(cur.pos) == '\u{0}':
+                tok(out, cur.spaces(), [])
+            else:
+                tok(out, cur.spaces(), ["meta.selector.css"])
+            continue
+        if cur.starts("/*"):
+            if css_comment(&mut cur, out):
+                st.mode = "comment"
+                return
+            continue
+        if c == '{':
+            tok(
+                out,
+                cur.take(1),
+                ["meta.property-list.css", "punctuation.section.property-list.css"],
+            )
+            st.depth += 1
+            if st.flag:
+                # an at-rule's block holds rules, not declarations
+                st.depths.push(st.depth)
+                st.flag = false
+            else:
+                css_declarations(&mut cur, out)
+            continue
+        if c == '}':
+            tok(
+                out,
+                cur.take(1),
+                ["meta.property-list.css", "punctuation.section.property-list.css"],
+            )
+            if st.depths.last() == .Some(st.depth):
+                _ := st.depths.pop()
+            st.depth -= 1
+            continue
+        if c == '@':
+            at := ["meta.at-rule.media.css"]
+            tok(
+                out,
+                cur.take(1),
+                under(
+                    &at,
+                    ["keyword.control.at-rule.media.css", "punctuation.definition.keyword.css"],
+                ),
+            )
+            s := cur.pos
+            while css_ident(cur.peek()):
+                cur.pos += 1
+            word := cur.text(s, cur.pos)
+            tok(out, word, under(&at, ["keyword.control.at-rule.media.css"]))
+            st.flag = word == "media" || word == "supports"
+            while !cur.done() && cur.peek() != '{':
+                d := cur.peek()
+                if d == '(':
+                    tok(out, cur.take(1), under(&at, ["punctuation.definition.group.begin.css"]))
+                else if d == ')':
+                    tok(out, cur.take(1), under(&at, ["punctuation.definition.group.end.css"]))
+                else if d == ':':
+                    tok(out, cur.take(1), under(&at, ["punctuation.separator.key-value.css"]))
+                else if is_digit(d):
+                    css_number(&mut cur, &at, out)
+                else if css_ident(d):
+                    s2 := cur.pos
+                    while css_ident(cur.peek()):
+                        cur.pos += 1
+                    w := cur.text(s2, cur.pos)
+                    scope := if cur.next_nonspace(cur.pos) == ':':
+                        "support.type.property-name.media.css"
+                    else:
+                        "support.constant.media.css"
+                    tok(out, w, under(&at, [scope]))
+                else if is_space(d):
+                    tok(out, cur.spaces(), at)
+                else:
+                    tok(out, cur.take(1), at)
+            continue
+        if in_rule:
+            css_declarations(&mut cur, out)
+            continue
+        css_selector(&mut cur, out)

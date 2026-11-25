@@ -1,0 +1,7 @@
+[package]
+name = "hdcmp"
+
+[capabilities]
+Console = true
+Args = true
+FsRead = true

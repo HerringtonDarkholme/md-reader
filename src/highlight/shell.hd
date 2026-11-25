@@ -1,0 +1,556 @@
+## Bash, after Sublime's ShellScript syntax as syntect ships it.
+
+use super.common.{
+    Cur,
+    LexState,
+    Tok,
+    in_list,
+    is_digit,
+    is_ident,
+    is_ident_start,
+    is_space,
+    tok,
+    under,
+}
+
+KEYWORDS := [
+    "if",
+    "then",
+    "else",
+    "elif",
+    "fi",
+    "for",
+    "in",
+    "do",
+    "done",
+    "while",
+    "until",
+    "case",
+    "esac",
+    "select",
+    "!",
+]
+BUILTINS := [
+    "echo",
+    "set",
+    "exit",
+    "cd",
+    "test",
+    "printf",
+    "read",
+    "return",
+    "source",
+    "eval",
+    "exec",
+    "shift",
+    "trap",
+    "unset",
+    "alias",
+    "true",
+    "false",
+    "pwd",
+    "type",
+    "wait",
+    "kill",
+    "let",
+    "ulimit",
+    "umask",
+    "getopts",
+    "hash",
+    "help",
+    "history",
+    "jobs",
+    "bg",
+    "fg",
+    "builtin",
+    "command",
+    "dirs",
+    "popd",
+    "pushd",
+    "shopt",
+    "times",
+    "caller",
+    "compgen",
+    "complete",
+    "disown",
+    "enable",
+    "logout",
+    "mapfile",
+    "readarray",
+    "suspend",
+    "break",
+    "continue",
+    "unalias",
+]
+MODIFIERS := ["export", "local", "declare", "readonly", "typeset"]
+
+fn keyword_scope(word: string) -> string:
+    match word:
+        "if" => "keyword.control.if.begin.shell"
+        "then" => "keyword.control.if.then.shell"
+        "else" => "keyword.control.if.else.shell"
+        "elif" => "keyword.control.if.elseif.shell"
+        "fi" => "keyword.control.if.end.shell"
+        "!" => "keyword.operator.logical.shell"
+        w => "keyword.control.$w.shell"
+
+## Ends an unquoted word.
+fn word_end(c: char) -> bool:
+    (
+        is_space(c)
+        || c == '\u{0}'
+        || c == '|'
+        || c == '&'
+        || c == ';'
+        || c == '<'
+        || c == '>'
+        || c == '('
+        || c == ')'
+        || c == '"'
+        || c == '\''
+        || c == '$'
+        || c == '`'
+    )
+
+fn is_param_op(c: char) -> bool:
+    c == ':' || c == '-' || c == '=' || c == '+' || c == '?' || c == '#' || c == '%' || c == '/'
+
+## `$NAME`, `${...}`, `$(...)` opener, `$1`, `$?` and friends.
+fn expansion(cur: &mut Cur, ctx: &List[string], out: &mut List[Tok]) -> bool:
+    next := cur.peek(1)
+    if next == '{':
+        group := under(ctx, ["meta.group.expansion.parameter.shell"])
+        tok(out, cur.take(1), under(&group, ["punctuation.definition.variable.shell"]))
+        tok(
+            out,
+            cur.take(1),
+            under(&group, ["punctuation.section.expansion.parameter.begin.shell"]),
+        )
+        if cur.peek() == '#' || cur.peek() == '!':
+            tok(out, cur.take(1), under(&group, ["keyword.operator.expansion.shell"]))
+        name := cur.ident()
+        tok(out, name, under(&group, ["variable.other.readwrite.shell"]))
+        let start = cur.pos
+        while !cur.done() && cur.peek() != '}':
+            if is_param_op(cur.peek()):
+                tok(out, cur.text(start, cur.pos), group)
+                op_start := cur.pos
+                while !cur.done() && is_param_op(cur.peek()):
+                    cur.pos += 1
+                tok(
+                    out,
+                    cur.text(op_start, cur.pos),
+                    under(&group, ["keyword.operator.assignment.shell"]),
+                )
+                start = cur.pos
+                while !cur.done() && cur.peek() != '}':
+                    cur.pos += 1
+                break
+            cur.pos += 1
+        tok(out, cur.text(start, cur.pos), group)
+        if cur.peek() == '}':
+            tok(
+                out,
+                cur.take(1),
+                under(&group, ["punctuation.section.expansion.parameter.end.shell"]),
+            )
+        return true
+    if is_ident_start(next) || is_digit(next):
+        group := under(ctx, ["meta.group.expansion.parameter.shell"])
+        tok(out, cur.take(1), under(&group, ["punctuation.definition.variable.shell"]))
+        name := if is_digit(cur.peek()): cur.take(1) else: cur.ident()
+        tok(out, name, under(&group, ["variable.other.readwrite.shell"]))
+        return true
+    if (
+        next == '?'
+        || next == '@'
+        || next == '*'
+        || next == '#'
+        || next == '$'
+        || next == '!'
+        || next == '-'
+    ):
+        group := under(ctx, ["meta.group.expansion.parameter.shell"])
+        tok(out, cur.take(1), under(&group, ["punctuation.definition.variable.shell"]))
+        tok(out, cur.take(1), under(&group, ["variable.language.special.shell"]))
+        return true
+    false
+
+## A double-quoted string body up to the closing quote; true when closed.
+fn double_body(cur: &mut Cur, ctx: &List[string], out: &mut List[Tok]) -> bool:
+    string_ctx := under(ctx, ["string.quoted.double.shell"])
+    let start = cur.pos
+    while !cur.done():
+        c := cur.peek()
+        if c == '"':
+            tok(out, cur.text(start, cur.pos), string_ctx)
+            tok(out, cur.take(1), under(&string_ctx, ["punctuation.definition.string.end.shell"]))
+            return true
+        if c == '\\' && cur.pos + 1 < cur.chars.len():
+            tok(out, cur.text(start, cur.pos), string_ctx)
+            tok(out, cur.take(2), under(&string_ctx, ["constant.character.escape.shell"]))
+            start = cur.pos
+            continue
+        if c == '$':
+            tok(out, cur.text(start, cur.pos), string_ctx)
+            if expansion(cur, &string_ctx, out):
+                start = cur.pos
+                continue
+            start = cur.pos
+        cur.pos += 1
+    tok(out, cur.text(start, cur.pos), string_ctx)
+    false
+
+fn single_body(cur: &mut Cur, ctx: &List[string], out: &mut List[Tok]) -> bool:
+    string_ctx := under(ctx, ["string.quoted.single.shell"])
+    start := cur.pos
+    while !cur.done():
+        if cur.peek() == '\'':
+            tok(out, cur.text(start, cur.pos), string_ctx)
+            tok(out, cur.take(1), under(&string_ctx, ["punctuation.definition.string.end.shell"]))
+            return true
+        cur.pos += 1
+    tok(out, cur.text(start, cur.pos), string_ctx)
+    false
+
+## A quoted string starting at the cursor. Returns the mode to carry to
+## the next line ("" when the string closed).
+fn quoted(cur: &mut Cur, ctx: &List[string], out: &mut List[Tok]) -> string:
+    if cur.peek() == '"':
+        tok(
+            out,
+            cur.take(1),
+            under(ctx, ["string.quoted.double.shell", "punctuation.definition.string.begin.shell"]),
+        )
+        return if double_body(cur, ctx, out): "" else: "dq"
+    tok(
+        out,
+        cur.take(1),
+        under(ctx, ["string.quoted.single.shell", "punctuation.definition.string.begin.shell"]),
+    )
+    if single_body(cur, ctx, out): "" else: "sq"
+
+## An assignment value: everything up to the next unquoted space.
+fn assignment_value(
+    cur: &mut Cur,
+    ctx: &List[string],
+    st: &mut LexState,
+    out: &mut List[Tok],
+) -> void:
+    value := under(ctx, ["string.unquoted.shell"])
+    let start = cur.pos
+    while !cur.done() && !is_space(cur.peek()):
+        c := cur.peek()
+        if c == ';' || c == '|' || c == '&' || c == ')' || c == '<' || c == '>':
+            break
+        if c == '"' || c == '\'':
+            tok(out, cur.text(start, cur.pos), value)
+            mode := quoted(cur, &value, out)
+            if mode != "":
+                st.mode = mode
+                st.context = value
+                return
+            start = cur.pos
+            continue
+        if c == '$':
+            tok(out, cur.text(start, cur.pos), value)
+            if expansion(cur, &value, out):
+                start = cur.pos
+                continue
+            start = cur.pos
+        cur.pos += 1
+    tok(out, cur.text(start, cur.pos), value)
+
+## `NAME=` at the cursor?
+fn at_assignment(cur: &Cur) -> bool:
+    if !is_ident_start(cur.peek()):
+        return false
+    let i = cur.pos
+    while i < cur.chars.len() && is_ident(cur.chars[i]):
+        i += 1
+    if cur.at(i) == '+' && cur.at(i + 1) == '=':
+        return true
+    cur.at(i) == '='
+
+fn assignment(cur: &mut Cur, ctx: &List[string], st: &mut LexState, out: &mut List[Tok]) -> void:
+    tok(out, cur.ident(), under(ctx, ["variable.other.readwrite.assignment.shell"]))
+    op := if cur.peek() == '+': cur.take(2) else: cur.take(1)
+    tok(out, op, under(ctx, ["keyword.operator.assignment.shell"]))
+    assignment_value(cur, ctx, st, out)
+
+## An option such as `-x` or `--name`, with the space before it.
+fn option(cur: &mut Cur, lead: string, out: &mut List[Tok]) -> void:
+    args := ["meta.function-call.arguments.shell", "variable.parameter.option.shell"]
+    dashes := if cur.peek(1) == '-': cur.take(2) else: cur.take(1)
+    tok(out, lead + dashes, under(&args, ["punctuation.definition.parameter.shell"]))
+    start := cur.pos
+    while !cur.done() && (is_ident(cur.peek()) || cur.peek() == '-' || cur.peek() == '.'):
+        cur.pos += 1
+    tok(out, cur.text(start, cur.pos), args)
+
+pub fn lex_shell(st: &mut LexState, line: string, out: &mut List[Tok]) -> void:
+    let mut cur = Cur::new(line)
+    let cmd = true
+    let args = false
+    let test = false
+    let in_for = false
+    let raw_args = false
+    if st.mode == "dq" || st.mode == "sq":
+        ctx := st.context
+        closed := if st.mode == "dq":
+            double_body(&mut cur, &ctx, out)
+        else:
+            single_body(&mut cur, &ctx, out)
+        if !closed:
+            return
+        st.mode = ""
+        st.context = []
+        args = true
+        cmd = false
+    while !cur.done():
+        c := cur.peek()
+        let arg_ctx: List[string] = if args: ["meta.function-call.arguments.shell"] else: []
+        if is_space(c):
+            lead := cur.spaces()
+            if (
+                args
+                && !raw_args
+                && cur.starts("--")
+                && (is_space(cur.peek(2)) || cur.peek(2) == '\u{0}')
+            ):
+                tok(
+                    out,
+                    lead + cur.take(2),
+                    ["meta.function-call.arguments.shell", "keyword.operator.end-of-options.shell"],
+                )
+                raw_args = true
+            else if (
+                args
+                && !test
+                && !raw_args
+                && cur.peek() == '-'
+                && !is_space(cur.peek(1))
+                && cur.peek(1) != '\u{0}'
+            ):
+                option(&mut cur, lead, out)
+            else:
+                tok(out, lead, arg_ctx)
+            continue
+        if c == '#':
+            tok(
+                out,
+                cur.take(1),
+                ["comment.line.number-sign.shell", "punctuation.definition.comment.begin.shell"],
+            )
+            tok(out, cur.take_rest(), ["comment.line.number-sign.shell"])
+            break
+        if c == '\\' && cur.pos + 1 >= cur.chars.len():
+            tok(out, cur.take(1), ["punctuation.separator.continuation.line.shell"])
+            break
+        if c == '|' || c == '&' || c == ';':
+            op := if cur.peek(1) == c && c != ';': cur.take(2) else: cur.take(1)
+            scope := match op:
+                "|" => "keyword.operator.logical.pipe.shell"
+                "||" => "keyword.operator.logical.or.shell"
+                "&&" => "keyword.operator.logical.and.shell"
+                "&" => "keyword.operator.logical.job.shell"
+                _ => "keyword.operator.logical.continue.shell"
+            tok(out, op, [scope])
+            cmd = true
+            args = false
+            test = false
+            raw_args = false
+            in_for = false
+            continue
+        if (
+            c == '>'
+            || c == '<'
+            || (is_digit(c) && (cur.peek(1) == '>' || cur.peek(1) == '<') && !cmd)
+        ):
+            if is_digit(c):
+                tok(
+                    out,
+                    cur.take(1),
+                    under(&arg_ctx, ["constant.numeric.integer.decimal.file-descriptor.shell"]),
+                )
+            let start = cur.pos
+            while cur.peek() == '>' || cur.peek() == '<' || cur.peek() == '&':
+                cur.pos += 1
+            tok(
+                out,
+                cur.text(start, cur.pos),
+                under(&arg_ctx, ["keyword.operator.assignment.redirection.shell"]),
+            )
+            if is_digit(cur.peek()):
+                tok(
+                    out,
+                    cur.take(1),
+                    under(&arg_ctx, ["constant.numeric.integer.decimal.file-descriptor.shell"]),
+                )
+            continue
+        if c == '"' || c == '\'':
+            mode := quoted(&mut cur, &arg_ctx, out)
+            if mode != "":
+                st.mode = mode
+                st.context = arg_ctx
+                return
+            if cmd:
+                cmd = false
+                args = true
+            continue
+        if c == '$':
+            if cur.peek(1) == '(':
+                tok(
+                    out,
+                    cur.take(2),
+                    under(
+                        &arg_ctx,
+                        [
+                            "meta.group.expansion.command.parens.shell",
+                            "punctuation.section.parens.begin.shell",
+                        ],
+                    ),
+                )
+                cmd = true
+                args = false
+                continue
+            if expansion(&mut cur, &arg_ctx, out):
+                if cmd:
+                    cmd = false
+                    args = true
+                continue
+            tok(out, cur.take(1), arg_ctx)
+            continue
+        if c == '(' || c == ')':
+            scope := if c == '(':
+                "punctuation.section.parens.begin.shell"
+            else:
+                "punctuation.section.parens.end.shell"
+            tok(out, cur.take(1), [scope])
+            continue
+        if cmd && (c == '{' || c == '}'):
+            scope := if c == '{':
+                "punctuation.section.braces.begin.shell"
+            else:
+                "punctuation.section.braces.end.shell"
+            tok(out, cur.take(1), [scope])
+            continue
+        if in_for:
+            if c == '*' || c == '?':
+                tok(
+                    out,
+                    cur.take(1),
+                    ["meta.group.for.shell", "keyword.operator.regexp.quantifier.shell"],
+                )
+                continue
+            word := cur.peek_ident()
+            if word == "in":
+                tok(out, cur.take(2), ["meta.group.for.shell", "keyword.control.in.shell"])
+                continue
+            start := cur.pos
+            while !word_end(cur.peek()) && cur.peek() != '*' && cur.peek() != '?':
+                cur.pos += 1
+            if cur.pos == start:
+                cur.pos += 1
+            tok(out, cur.text(start, cur.pos), ["meta.group.for.shell"])
+            continue
+        if cmd:
+            if at_assignment(&cur):
+                assignment(&mut cur, &[], st, out)
+                if st.mode != "":
+                    return
+                continue
+            start := cur.pos
+            while !word_end(cur.peek()):
+                cur.pos += 1
+            if cur.pos == start:
+                cur.pos += 1
+            word := cur.text(start, cur.pos)
+            if in_list(word, &KEYWORDS):
+                tok(out, word, [keyword_scope(word)])
+                if word == "for" || word == "select":
+                    in_for = true
+                    cmd = false
+                continue
+            if word == "function":
+                tok(out, word, ["meta.function.shell", "storage.type.function.shell"])
+                tok(out, cur.spaces(), ["meta.function.shell"])
+                tok(out, cur.ident(), ["meta.function.shell", "entity.name.function.shell"])
+                continue
+            if in_list(word, &MODIFIERS):
+                tok(out, word, ["meta.function-call.shell", "storage.modifier.shell"])
+                # names and assignments that follow
+                while !cur.done():
+                    sp := cur.spaces()
+                    tok(out, sp, ["meta.function-call.shell"])
+                    if at_assignment(&cur):
+                        assignment(&mut cur, &["meta.function-call.shell"], st, out)
+                        if st.mode != "":
+                            return
+                    else if cur.peek() == '-':
+                        option(&mut cur, "", out)
+                    else if is_ident_start(cur.peek()):
+                        tok(
+                            out,
+                            cur.ident(),
+                            [
+                                "meta.function-call.shell",
+                                "variable.other.readwrite.assignment.shell",
+                            ],
+                        )
+                    else:
+                        break
+                cmd = false
+                continue
+            if word == "[" || word == "[[":
+                tok(out, word, ["meta.function-call.shell", "support.function.test.begin.shell"])
+                test = true
+            else if in_list(word, &BUILTINS):
+                tok(out, word, ["meta.function-call.shell", "support.function.$word.shell"])
+                raw_args = word == "set"
+            else if cur.peek() == '(' && cur.peek(1) == ')':
+                tok(out, word, ["meta.function.shell", "entity.name.function.shell"])
+                tok(
+                    out,
+                    cur.take(1),
+                    ["meta.function.shell", "punctuation.section.parens.begin.shell"],
+                )
+                tok(
+                    out,
+                    cur.take(1),
+                    ["meta.function.shell", "punctuation.section.parens.end.shell"],
+                )
+                continue
+            else:
+                tok(out, word, ["meta.function-call.shell", "variable.function.shell"])
+            cmd = false
+            args = true
+            continue
+        # an argument word
+        if test && (c == ']'):
+            close := if cur.peek(1) == ']': cur.take(2) else: cur.take(1)
+            tok(
+                out,
+                close,
+                ["meta.function-call.arguments.shell", "support.function.test.end.shell"],
+            )
+            test = false
+            continue
+        if c == '-' && !raw_args && !is_space(cur.peek(1)) && cur.peek(1) != '\u{0}':
+            option(&mut cur, "", out)
+            continue
+        let start = cur.pos
+        while !word_end(cur.peek()) && !(test && cur.peek() == ']'):
+            if cur.peek() == '\\' && cur.pos + 1 < cur.chars.len():
+                tok(out, cur.text(start, cur.pos), ["meta.function-call.arguments.shell"])
+                tok(
+                    out,
+                    cur.take(2),
+                    ["meta.function-call.arguments.shell", "constant.character.escape.shell"],
+                )
+                start = cur.pos
+                continue
+            cur.pos += 1
+        if cur.pos == start && !cur.done() && word_end(cur.peek()):
+            cur.pos += 1
+        tok(out, cur.text(start, cur.pos), ["meta.function-call.arguments.shell"])

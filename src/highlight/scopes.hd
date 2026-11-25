@@ -1,0 +1,144 @@
+## TextMate scope selectors and theme resolution, ported from syntect 5.3
+## (`ScopeStack::does_match`, `Highlighter::style_for_stack`).
+
+use pkg.style.{BOLD, Color, ITALIC, Style, UNDERLINED}
+
+## One theme selector with the style it sets. `fg` is 0xRRGGBB or -1;
+## `font` is a mask (1 bold, 2 italic, 4 underline) or -1.
+pub struct Rule:
+    pub path: List[string]
+    pub excludes: List[List[string]]
+    pub fg: i64
+    pub font: i64
+
+pub struct ThemeData:
+    pub name: string
+    pub foreground: i64
+    pub rules: List[Rule]
+
+## A theme ready for lookups: single-scope selectors sorted longest first,
+## as syntect's `Highlighter::new` does, plus a cache of resolved stacks.
+pub struct Resolver:
+    foreground: i64
+    singles: List[(string, usize, i64, i64)]
+    multis: List[Rule]
+    cache: Map[string, Style]
+
+fn trim_dots(scope: string) -> string:
+    let s = scope
+    while s.ends_with("."):
+        s = s.slice(0, s.len() - 1)
+    s
+
+fn atoms(scope: string) -> usize:
+    trimmed := trim_dots(scope)
+    if trimmed.is_empty():
+        return 0
+    n := trimmed.count(".") + 1
+    if n > 8: 8 else: n
+
+## Whether selector scope `prefix` names `scope` or one of its parents, atom-wise.
+pub fn is_prefix_of(prefix: string, scope: string) -> bool:
+    p := trim_dots(prefix)
+    if p.is_empty():
+        return true
+    scope == p || (scope.starts_with(p) && scope.slice(p.len(), p.len() + 1) == ".")
+
+fn power(i: usize) -> f64:
+    2.0.powi(i32(3 * i))
+
+## syntect's `ScopeStack::does_match`: the selector path must match the stack
+## in order; deeper matches and longer selector scopes score higher.
+pub fn path_match(path: &List[string], stack: &List[string]) -> f64?:
+    if path.is_empty():
+        return .Some(1.0)
+    let sel = 0
+    let score = 0.0
+    for (i, scope) in stack.iter().enumerate():
+        if is_prefix_of(path[sel], scope):
+            score += f64(atoms(path[sel])) * power(i)
+            sel += 1
+            if sel >= path.len():
+                return .Some(score)
+    .None
+
+fn rule_match(rule: &Rule, stack: &List[string]) -> f64?:
+    for ex in rule.excludes:
+        if ex.is_empty() || path_match(&ex, stack).is_some():
+            return .None
+    path_match(&rule.path, stack)
+
+fn to_color(rgb: i64) -> Color:
+    Color.Rgb(u8(rgb / 65536 % 256), u8(rgb / 256 % 256), u8(rgb % 256))
+
+fn font_style(mask: i64) -> Style:
+    let s = Style::new()
+    if mask % 2 == 1:
+        s = s.add_mod(BOLD())
+    if mask / 2 % 2 == 1:
+        s = s.add_mod(ITALIC())
+    if mask / 4 % 2 == 1:
+        s = s.add_mod(UNDERLINED())
+    s
+
+impl Resolver:
+    pub fn new(theme: ThemeData) -> Resolver:
+        let mut singles: List[(string, usize, i64, i64)] = []
+        let mut multis: List[Rule] = []
+        for rule in theme.rules:
+            if rule.path.len() == 1 && rule.excludes.is_empty():
+                singles.push((rule.path[0], atoms(rule.path[0]), rule.fg, rule.font))
+            else:
+                multis.push(rule)
+        # stable sort, longest selector scope first
+        sorted := singles.sorted_by_key(fn(entry): 8 - entry._1)
+        Resolver { foreground: theme.foreground, singles: sorted, multis: multis, cache: {} }
+
+    pub fn default_style(&self) -> Style:
+        Style::fg(to_color(self.foreground))
+
+    ## The style for a scope stack, outermost scope first.
+    pub fn style_for(&mut self, stack: &List[string]) -> Style:
+        key := stack.join(" ")
+        match self.cache.get(key):
+            .Some(found) => return found
+            .None => pass
+        let fg = self.foreground
+        let fg_score = -1.0
+        let font: i64 = 0
+        let font_score = -1.0
+        for (i, scope) in stack.iter().enumerate():
+            for entry in self.singles:
+                if is_prefix_of(entry._0, scope):
+                    score := f64(entry._1) * power(i)
+                    if score > fg_score && entry._2 >= 0:
+                        fg = entry._2
+                        fg_score = score
+                    if score > font_score && entry._3 >= 0:
+                        font = entry._3
+                        font_score = score
+        for rule in self.multis:
+            match rule_match(&rule, stack):
+                .Some(score) =>
+                    if score > fg_score && rule.fg >= 0:
+                        fg = rule.fg
+                        fg_score = score
+                    if score > font_score && rule.font >= 0:
+                        font = rule.font
+                        font_score = score
+                .None => pass
+        style := font_style(font).with_fg(to_color(fg))
+        self.cache[key] = style
+        style
+
+tests:
+    it("matches scopes atom-wise"):
+        assert(is_prefix_of("string", "string.quoted.double"))
+        assert(is_prefix_of("string.quoted", "string.quoted"))
+        assert(!is_prefix_of("string.quo", "string.quoted"))
+        assert(!is_prefix_of("comment", "string"))
+
+    it("scores deeper and longer matches higher, as syntect does"):
+        stack := ["a.b", "c.d", "j", "e.f"]
+        assert_equal(path_match(&["a.b", "e.f"], &stack), .Some(2.0 + 2.0 * 512.0))
+        assert_equal(path_match(&["x"], &stack), .None)

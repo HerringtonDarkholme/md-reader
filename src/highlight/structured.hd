@@ -1,0 +1,368 @@
+## JSON and YAML (syntect also highlights TOML with its YAML syntax).
+
+use super.common.{Cur, LexState, Tok, is_digit, is_space, tok, under}
+
+DICT := "meta.structure.dictionary.json"
+KEY := "meta.structure.dictionary.key.json"
+VALUE := "meta.structure.dictionary.value.json"
+ARRAY := "meta.structure.array.json"
+
+fn top(st: &LexState) -> string:
+    match st.context.last():
+        .Some(s) => s
+        .None => ""
+
+fn pop(st: &mut LexState) -> void:
+    _ := st.context.pop()
+
+## Leave a finished dictionary value.
+fn end_value(st: &mut LexState) -> void:
+    if top(st) == VALUE:
+        pop(st)
+
+fn json_string(cur: &mut Cur, ctx: &List[string], out: &mut List[Tok]) -> void:
+    s := under(ctx, ["string.quoted.double.json"])
+    tok(out, cur.take(1), under(&s, ["punctuation.definition.string.begin.json"]))
+    let start = cur.pos
+    while !cur.done():
+        c := cur.peek()
+        if c == '"':
+            tok(out, cur.text(start, cur.pos), s)
+            tok(out, cur.take(1), under(&s, ["punctuation.definition.string.end.json"]))
+            return
+        if c == '\\':
+            tok(out, cur.text(start, cur.pos), s)
+            tok(out, cur.take(2), under(&s, ["constant.character.escape.json"]))
+            start = cur.pos
+            continue
+        cur.pos += 1
+    tok(out, cur.text(start, cur.pos), s)
+
+pub fn lex_json(st: &mut LexState, line: string, out: &mut List[Tok]) -> void:
+    let mut cur = Cur::new(line)
+    while !cur.done():
+        c := cur.peek()
+        ctx := st.context
+        if is_space(c):
+            tok(out, cur.spaces(), ctx)
+            continue
+        if cur.starts("//"):
+            tok(
+                out,
+                cur.take(2),
+                under(
+                    &ctx,
+                    ["comment.line.double-slash.js", "punctuation.definition.comment.json"],
+                ),
+            )
+            tok(out, cur.take_rest(), under(&ctx, ["comment.line.double-slash.js"]))
+            break
+        if c == '{':
+            st.context.push(DICT)
+            inner := st.context
+            tok(out, cur.take(1), under(&inner, ["punctuation.section.dictionary.begin.json"]))
+            continue
+        if c == '}':
+            end_value(st)
+            inner := st.context
+            tok(out, cur.take(1), under(&inner, ["punctuation.section.dictionary.end.json"]))
+            if top(st) == DICT:
+                pop(st)
+            continue
+        if c == '[':
+            st.context.push(ARRAY)
+            inner := st.context
+            tok(out, cur.take(1), under(&inner, ["punctuation.section.array.begin.json"]))
+            continue
+        if c == ']':
+            inner := st.context
+            tok(out, cur.take(1), under(&inner, ["punctuation.section.array.end.json"]))
+            if top(st) == ARRAY:
+                pop(st)
+            continue
+        if c == ':' && top(st) == DICT:
+            st.context.push(VALUE)
+            inner := st.context
+            tok(
+                out,
+                cur.take(1),
+                under(&inner, ["punctuation.separator.dictionary.key-value.json"]),
+            )
+            continue
+        if c == ',':
+            if top(st) == VALUE:
+                tok(out, cur.take(1), under(&ctx, ["punctuation.separator.dictionary.pair.json"]))
+                pop(st)
+            else if top(st) == ARRAY:
+                tok(out, cur.take(1), under(&ctx, ["punctuation.separator.array.json"]))
+            else:
+                tok(out, cur.take(1), ctx)
+            continue
+        if c == '"':
+            if top(st) == DICT:
+                json_string(&mut cur, &under(&ctx, [KEY]), out)
+            else:
+                json_string(&mut cur, &ctx, out)
+            continue
+        if is_digit(c) || c == '-':
+            start := cur.pos
+            cur.pos += 1
+            while (
+                is_digit(cur.peek())
+                || cur.peek() == '.'
+                || cur.peek() == 'e'
+                || cur.peek() == 'E'
+                || cur.peek() == '+'
+                || cur.peek() == '-'
+            ):
+                cur.pos += 1
+            tok(out, cur.text(start, cur.pos), under(&ctx, ["constant.numeric.json"]))
+            continue
+        word := cur.peek_ident()
+        if word == "true" || word == "false" || word == "null":
+            tok(out, cur.take(word.len()), under(&ctx, ["constant.language.json"]))
+            continue
+        tok(out, cur.take(1), under(&ctx, ["invalid.illegal.expected-dictionary-separator.json"]))
+
+# ---- YAML ----
+
+fn yaml_scalar_scope(text: string) -> string:
+    t := text.trim()
+    if (
+        t == "true"
+        || t == "false"
+        || t == "True"
+        || t == "False"
+        || t == "TRUE"
+        || t == "FALSE"
+        || t == "yes"
+        || t == "no"
+        || t == "on"
+        || t == "off"
+    ):
+        return "constant.language.boolean.yaml"
+    if t == "null" || t == "~" || t == "Null" || t == "NULL":
+        return "constant.language.null.yaml"
+    if t.parse::[i64]().is_ok() || (t.starts_with("0x") && t.len() > 2):
+        return "constant.numeric.integer.yaml"
+    if t.parse::[f64]().is_ok() && t.contains("."):
+        return "constant.numeric.float.yaml"
+    "string.unquoted.plain.out.yaml"
+
+## The offset of a comment: `#` at the start or after whitespace, outside quotes.
+fn comment_at(cur: &Cur) -> usize:
+    let quote = '\u{0}'
+    let i = cur.pos
+    while i < cur.chars.len():
+        c := cur.chars[i]
+        if quote != '\u{0}':
+            if c == quote:
+                quote = '\u{0}'
+        else if (
+            (c == '"' || c == '\'')
+            && (
+                i == cur.pos
+                || is_space(cur.chars[i - 1])
+                || cur.chars[i - 1] == '['
+                || cur.chars[i - 1] == ','
+                || cur.chars[i - 1] == ':'
+            )
+        ):
+            quote = c
+        else if c == '#' && (i == 0 || is_space(cur.chars[i - 1])):
+            return i
+        i += 1
+    cur.chars.len()
+
+fn yaml_comment(cur: &mut Cur, out: &mut List[Tok]) -> void:
+    tok(
+        out,
+        cur.take(1),
+        ["comment.line.number-sign.yaml", "punctuation.definition.comment.line.number-sign.yaml"],
+    )
+    tok(out, cur.take_rest(), ["comment.line.number-sign.yaml"])
+
+fn yaml_quoted(cur: &mut Cur, end: usize, out: &mut List[Tok]) -> void:
+    q := cur.peek()
+    scope := if q == '"': "string.quoted.double.yaml" else: "string.quoted.single.yaml"
+    tok(out, cur.take(1), [scope, "punctuation.definition.string.begin.yaml"])
+    let start = cur.pos
+    while cur.pos < end:
+        c := cur.peek()
+        if c == q:
+            tok(out, cur.text(start, cur.pos), [scope])
+            tok(out, cur.take(1), [scope, "punctuation.definition.string.end.yaml"])
+            return
+        if c == '\\' && q == '"':
+            tok(out, cur.text(start, cur.pos), [scope])
+            tok(out, cur.take(2), [scope, "constant.character.escape.yaml"])
+            start = cur.pos
+            continue
+        cur.pos += 1
+    tok(out, cur.text(start, cur.pos), [scope])
+
+## A flow sequence or mapping, `[a, b]` or `{k: v}`, up to `end`.
+fn yaml_flow(cur: &mut Cur, end: usize, out: &mut List[Tok]) -> void:
+    let stack: List[string] = []
+    let mut ctx = stack
+    while cur.pos < end:
+        c := cur.peek()
+        if c == '[':
+            ctx.push("meta.flow-sequence.yaml")
+            tok(out, cur.take(1), under(&ctx, ["punctuation.definition.sequence.begin.yaml"]))
+            continue
+        if c == ']':
+            tok(out, cur.take(1), under(&ctx, ["punctuation.definition.sequence.end.yaml"]))
+            _ := ctx.pop()
+            continue
+        if c == '{':
+            ctx.push("meta.flow-mapping.yaml")
+            tok(out, cur.take(1), under(&ctx, ["punctuation.definition.mapping.begin.yaml"]))
+            continue
+        if c == '}':
+            tok(out, cur.take(1), under(&ctx, ["punctuation.definition.mapping.end.yaml"]))
+            _ := ctx.pop()
+            continue
+        if c == ',':
+            sep := if ctx.last() == .Some("meta.flow-mapping.yaml"):
+                "punctuation.separator.mapping.yaml"
+            else:
+                "punctuation.separator.sequence.yaml"
+            tok(out, cur.take(1), under(&ctx, [sep]))
+            continue
+        if is_space(c):
+            tok(out, cur.spaces(), ctx)
+            continue
+        if c == '"' || c == '\'':
+            q := c
+            scope := if q == '"': "string.quoted.double.yaml" else: "string.quoted.single.yaml"
+            tok(out, cur.take(1), under(&ctx, [scope, "punctuation.definition.string.begin.yaml"]))
+            s := cur.pos
+            while cur.pos < end && cur.peek() != q:
+                cur.pos += 1
+            tok(out, cur.text(s, cur.pos), under(&ctx, [scope]))
+            if cur.pos < end:
+                tok(
+                    out,
+                    cur.take(1),
+                    under(&ctx, [scope, "punctuation.definition.string.end.yaml"]),
+                )
+            continue
+        if ctx.is_empty():
+            tok(out, cur.text(cur.pos, end), ["string.unquoted.plain.out.yaml"])
+            cur.pos = end
+            continue
+        s := cur.pos
+        while cur.pos < end && !",[]{}".contains(cur.peek().to_string()):
+            if cur.peek() == ':' && (cur.pos + 1 >= end || is_space(cur.peek(1))):
+                break
+            cur.pos += 1
+        let text = cur.text(s, cur.pos)
+        trimmed := text.trim_end()
+        trail := text.slice(trimmed.len(), text.len())
+        kind := yaml_scalar_scope(trimmed)
+        plain := if kind == "string.unquoted.plain.out.yaml":
+            "string.unquoted.plain.in.yaml"
+        else:
+            kind
+        if cur.peek() == ':' && cur.pos < end:
+            tok(
+                out,
+                trimmed,
+                under(&ctx, ["string.unquoted.plain.in.yaml", "entity.name.tag.yaml"]),
+            )
+            tok(out, trail, ctx)
+            tok(out, cur.take(1), under(&ctx, ["punctuation.separator.key-value.mapping.yaml"]))
+        else:
+            tok(out, trimmed, under(&ctx, [plain]))
+            tok(out, trail, ctx)
+
+## A value after `key:` or `- `, up to `end`.
+fn yaml_value(cur: &mut Cur, end: usize, out: &mut List[Tok]) -> void:
+    if cur.pos >= end:
+        return
+    c := cur.peek()
+    if c == '"' || c == '\'':
+        yaml_quoted(cur, end, out)
+        tok(out, cur.text(cur.pos, end), [])
+        cur.pos = end
+        return
+    if c == '[' || c == '{':
+        yaml_flow(cur, end, out)
+        return
+    if c == '|' || c == '>':
+        tok(out, cur.text(cur.pos, end), ["keyword.control.flow.block-scalar.literal.yaml"])
+        cur.pos = end
+        return
+    if c == '&' || c == '*':
+        start := cur.pos
+        while cur.pos < end && !is_space(cur.peek()):
+            cur.pos += 1
+        kind := if c == '&': "entity.name.other.anchor.yaml" else: "variable.other.alias.yaml"
+        tok(out, cur.text(start, cur.pos), [kind])
+        tok(out, cur.spaces(), [])
+        yaml_value(cur, end, out)
+        return
+    text := cur.text(cur.pos, end)
+    trimmed := text.trim_end()
+    tok(out, trimmed, [yaml_scalar_scope(trimmed)])
+    tok(out, text.slice(trimmed.len(), text.len()), [])
+    cur.pos = end
+
+## Where a `key:` ends (the colon), if this looks like a mapping key.
+fn key_colon(cur: &Cur, end: usize) -> usize?:
+    let i = cur.pos
+    if cur.peek() == '"' || cur.peek() == '\'':
+        q := cur.peek()
+        i += 1
+        while i < end && cur.chars[i] != q:
+            i += 1
+        i += 1
+        if i < end && cur.chars[i] == ':' && (i + 1 >= end || is_space(cur.chars[i + 1])):
+            return .Some(i)
+        return .None
+    while i < end:
+        c := cur.chars[i]
+        if c == ':' && (i + 1 >= end || is_space(cur.chars[i + 1])):
+            return .Some(i)
+        if c == '[' || c == '{' || c == '"' || c == '\'' || c == ',':
+            return .None
+        i += 1
+    .None
+
+pub fn lex_yaml(st: &mut LexState, line: string, out: &mut List[Tok]) -> void:
+    let mut cur = Cur::new(line)
+    _ := st
+    tok(out, cur.spaces(), [])
+    if cur.done():
+        return
+    if cur.starts("---") || cur.starts("..."):
+        tok(out, cur.take(3), ["entity.other.document.begin.yaml"])
+    end := comment_at(&cur)
+    while cur.pos < end:
+        # block sequence items
+        if cur.peek() == '-' && (cur.pos + 1 >= end || is_space(cur.peek(1))):
+            tok(out, cur.take(1), ["punctuation.definition.block.sequence.item.yaml"])
+            tok(out, cur.spaces(), [])
+            continue
+        match key_colon(&cur, end):
+            .Some(colon) =>
+                key_text := cur.text(cur.pos, colon)
+                if key_text.starts_with("\"") || key_text.starts_with("'"):
+                    yaml_quoted(&mut cur, colon, out)
+                else:
+                    trimmed := key_text.trim_end()
+                    tok(out, trimmed, ["string.unquoted.plain.out.yaml", "entity.name.tag.yaml"])
+                    tok(out, key_text.slice(trimmed.len(), key_text.len()), [])
+                    cur.pos = colon
+                tok(out, cur.take(1), ["punctuation.separator.key-value.mapping.yaml"])
+                tok(out, cur.spaces(), [])
+                continue
+            .None => pass
+        yaml_value(&mut cur, end, out)
+        break
+    if cur.pos < cur.chars.len():
+        tok(out, cur.text(cur.pos, end), [])
+        cur.pos = end
+        if !cur.done():
+            yaml_comment(&mut cur, out)

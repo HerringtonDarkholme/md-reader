@@ -1,21 +1,260 @@
-## Placeholder; replaced by the highlighter.
+## Code highlighting that approximates syntect 5.3 with its default syntaxes
+## and themes, as Leaf uses it (`markdown/syntax.rs`).
+##
+## Hand-written lexers produce TextMate-style scope stacks for the common
+## languages; the scopes are styled by a port of syntect's theme matching,
+## with the rules of syntect's seven default themes.
 
-use pkg.style.{Color, Span, Style}
+use pkg.style.{Span, Style}
+use self.common.{LexState, Tok}
+use self.scopes.{Resolver, ThemeData}
+use self.syntaxes.syntax_table
+use self.themes.{theme_0, theme_1, theme_2, theme_3, theme_4, theme_5, theme_6, theme_names}
+use self.shell.lex_shell
+use self.clike.lex_clike
+use self.python.lex_python
+use self.structured.{lex_json, lex_yaml}
+use self.web.{lex_css, lex_html}
+use self.misc.{lex_diff, lex_markdown, lex_sql}
 
+SYNTAXES := syntax_table()
+
+fn by_extension(ext: string) -> string?:
+    lower := ext.lower()
+    for (name, exts) in SYNTAXES:
+        for e in exts:
+            if e.lower() == lower:
+                return .Some(name)
+    .None
+
+fn by_token(token: string) -> string?:
+    match by_extension(token):
+        .Some(name) => return .Some(name)
+        .None => pass
+    lower := token.lower()
+    for (name, _) in SYNTAXES:
+        if name.lower() == lower:
+            return .Some(name)
+    .None
+
+fn by_name(name: string) -> string?:
+    for (n, _) in SYNTAXES:
+        if n == name:
+            return .Some(n)
+    .None
+
+fn aliases(normalized: string) -> List[string]:
+    match normalized:
+        "ts" => ["JavaScript", "js", "javascript", "TypeScript", "ts", "typescript"]
+        "typescript" => ["JavaScript", "js", "javascript", "TypeScript", "ts", "typescript"]
+        "tsx" => ["JSX", "jsx", "JavaScript", "js", "typescriptreact", "tsx"]
+        "js" => ["JavaScript", "js", "javascript"]
+        "javascript" => ["JavaScript", "js", "javascript"]
+        "jsx" => ["JSX", "jsx", "JavaScript React", "JavaScript", "js"]
+        "shell" => ["Bourne Again Shell (bash)", "bash", "sh"]
+        "bash" => ["Bourne Again Shell (bash)", "bash", "sh"]
+        "sh" => ["Bourne Again Shell (bash)", "bash", "sh"]
+        "zsh" => ["Bourne Again Shell (bash)", "bash", "sh"]
+        "py" => ["Python", "py", "python"]
+        "python" => ["Python", "py", "python"]
+        "c" => ["C", "c"]
+        "cpp" => ["C++", "cpp", "cxx", "cc"]
+        "cxx" => ["C++", "cpp", "cxx", "cc"]
+        "cc" => ["C++", "cpp", "cxx", "cc"]
+        "c++" => ["C++", "cpp", "cxx", "cc"]
+        "json" => ["JSON", "json"]
+        "json5" => ["JSON", "json"]
+        "toml" => ["TOML", "toml", "YAML", "yml", "yaml"]
+        "java" => ["Java", "java"]
+        "kt" => ["Kotlin", "kt", "kotlin", "Java", "java"]
+        "kotlin" => ["Kotlin", "kt", "kotlin", "Java", "java"]
+        "ps1" => ["PowerShell", "ps1", "powershell", "bash", "sh"]
+        "powershell" => ["PowerShell", "ps1", "powershell", "bash", "sh"]
+        "pwsh" => ["PowerShell", "ps1", "powershell", "bash", "sh"]
+        "docker" => ["Dockerfile", "dockerfile", "bash", "sh"]
+        "dockerfile" => ["Dockerfile", "dockerfile", "bash", "sh"]
+        "yml" => ["YAML", "yml", "yaml"]
+        "yaml" => ["YAML", "yml", "yaml"]
+        "rs" => ["Rust", "rs", "rust"]
+        "rust" => ["Rust", "rs", "rust"]
+        _ => []
+
+fn normalize(raw: string) -> string:
+    let end = raw.len()
+    for (i, c) in raw.char_indices():
+        if c.is_whitespace() || c == ',' || c == '{':
+            end = i
+            break
+    raw.slice(0, end).trim().lower()
+
+## The syntect syntax name Leaf's `resolve_syntax` picks for a fence's info
+## string, or `.None` when it falls back to plain text.
 pub fn resolve_language(lang: string) -> string?:
-    if lang.trim() == "": .None else: .Some(lang.trim().lower())
+    raw := lang.trim()
+    normalized := normalize(raw)
+    php := ["php", "php3", "php4", "php5", "php7", "phtml"]
+    if php.contains(&normalized):
+        match by_name("PHP Source"):
+            .Some(name) => return .Some(name)
+            .None => pass
+    let found = by_token(raw)
+    if found.is_none():
+        found = by_extension(raw)
+    if found.is_none():
+        found = by_token(normalized)
+    if found.is_none():
+        found = by_extension(normalized)
+    if found.is_none():
+        for alias in aliases(normalized):
+            found = by_token(alias)
+            if found.is_none():
+                found = by_extension(alias)
+            if found.is_none():
+                found = by_name(alias)
+            if found.is_some():
+                break
+    match found:
+        .Some("Plain Text") => .None
+        other => other
 
+fn theme_data(name: string) -> ThemeData:
+    names := theme_names()
+    let index = names.index_of("base16-ocean.dark").unwrap_or(0)
+    match names.index_of(name):
+        .Some(i) => index = i
+        .None => pass
+    match index:
+        0 => theme_0()
+        1 => theme_1()
+        2 => theme_2()
+        3 => theme_3()
+        4 => theme_4()
+        5 => theme_5()
+        _ => theme_6()
+
+## The root scope syntect gives each syntax.
+fn root_scope(syntax: string) -> string:
+    match syntax:
+        "Rust" => "source.rust"
+        "Python" => "source.python"
+        "JavaScript" => "source.js"
+        "JSON" => "source.json"
+        "Bourne Again Shell (bash)" => "source.shell.bash"
+        "YAML" => "source.yaml"
+        "C" => "source.c"
+        "C++" => "source.c++"
+        "Go" => "source.go"
+        "Java" => "source.java"
+        "HTML" => "text.html.basic"
+        "CSS" => "source.css"
+        "Diff" => "source.diff"
+        "SQL" => "source.sql"
+        "Markdown" => "text.html.markdown"
+        _ => "text.plain"
+
+fn lex(syntax: string, state: &mut LexState, line: string, out: &mut List[Tok]) -> void:
+    match syntax:
+        "Bourne Again Shell (bash)" => lex_shell(state, line, out)
+        "Rust" => lex_clike("rust", state, line, out)
+        "JavaScript" => lex_clike("js", state, line, out)
+        "C" => lex_clike("c", state, line, out)
+        "C++" => lex_clike("c++", state, line, out)
+        "Go" => lex_clike("go", state, line, out)
+        "Java" => lex_clike("java", state, line, out)
+        "Python" => lex_python(state, line, out)
+        "JSON" => lex_json(state, line, out)
+        "YAML" => lex_yaml(state, line, out)
+        "HTML" => lex_html(state, line, out)
+        "CSS" => lex_css(state, line, out)
+        "Diff" => lex_diff(state, line, out)
+        "SQL" => lex_sql(state, line, out)
+        "Markdown" => lex_markdown(state, line, out)
+        _ => out.push(Tok { text: line, scopes: [] })
+
+## syntect's `LinesWithEndings`, without the endings: a final newline does
+## not start another line.
+fn split_lines(code: string) -> List[string]:
+    if code.is_empty():
+        return []
+    let mut lines = code.split("\n")
+    if code.ends_with("\n"):
+        _ := lines.pop()
+    lines
+
+## Highlight `code` for the fence language `lang` with the syntect theme
+## named `syntax_theme` (base16-ocean.dark when unknown). One list of spans
+## per line, without the newline; tabs are left for the caller to expand.
 pub fn highlight(code: string, lang: string, syntax_theme: string) -> List[List[Span]]:
-    _ := lang
-    _ := syntax_theme
-    let mut out: List[List[Span]] = []
-    let rest = code
-    while rest != "":
-        match rest.find("\n"):
-            .Some(i) =>
-                out.push([Span::styled(rest.slice(0, i), Style::fg(.Rgb(192, 197, 206)))])
-                rest = rest.slice(i + 1, rest.len())
-            .None =>
-                out.push([Span::styled(rest, Style::fg(.Rgb(192, 197, 206)))])
-                rest = ""
-    out
+    syntax := resolve_language(lang).unwrap_or("Plain Text")
+    root := root_scope(syntax)
+    let mut resolver = Resolver::new(theme_data(syntax_theme))
+    let mut state = LexState {}
+    let mut result: List[List[Span]] = []
+    for line in split_lines(code):
+        let mut toks: List[Tok] = []
+        lex(syntax, &mut state, line, &mut toks)
+        let mut spans: List[Span] = []
+        for t in toks:
+            if t.text.is_empty():
+                continue
+            let mut stack: List[string] = [root]
+            for s in t.scopes:
+                stack.push(s)
+            style := resolver.style_for(&stack)
+            match spans.last():
+                .Some(prev) if prev.style == style =>
+                    last := spans.len() - 1
+                    spans[last] = Span::styled(prev.content + t.text, style)
+                _ => spans.push(Span::styled(t.text, style))
+        result.push(spans)
+    result
+
+## The default foreground of a syntect theme, for text outside any token.
+pub fn default_style(syntax_theme: string) -> Style:
+    Resolver::new(theme_data(syntax_theme)).default_style()
+
+tests:
+    use pkg.style.{BOLD, Color}
+
+    fn colors(line: List[Span]) -> List[(string, Color)]:
+        line.map(fn(span): (span.content, span.style.fg.unwrap_or(.Reset)))
+
+    it("resolves fence languages as Leaf's resolve_syntax does"):
+        assert_equal(resolve_language("rust"), .Some("Rust"))
+        assert_equal(resolve_language("ts"), .Some("JavaScript"))
+        assert_equal(resolve_language("toml"), .Some("YAML"))
+        assert_equal(resolve_language("powershell"), .Some("Bourne Again Shell (bash)"))
+        assert_equal(resolve_language("Python {.line-numbers}"), .Some("Python"))
+        assert_equal(resolve_language("php"), .Some("PHP Source"))
+        assert_equal(resolve_language("ruby"), .Some("Ruby"))
+        assert_equal(resolve_language("vim"), .None)
+        assert_equal(resolve_language(""), .None)
+        assert_equal(resolve_language("unknownlang"), .None)
+
+    it("splits lines like LinesWithEndings"):
+        assert_equal(highlight("a\nb\n", "", "base16-ocean.dark").len(), 2)
+        assert_equal(highlight("a\n\nb", "", "base16-ocean.dark").len(), 3)
+        assert_equal(highlight("", "", "base16-ocean.dark").len(), 0)
+
+    it("gives plain text one span per line in the theme's foreground"):
+        lines := highlight("plain\ttext\n\n", "text", "base16-ocean.dark")
+        assert_equal(colors(lines[0]), [("plain\ttext", Color.Rgb(192, 197, 206))])
+        assert_equal(lines[1].len(), 0)
+
+    it("colors bash like syntect"):
+        lines := highlight("leaf --inline README.md | less\n", "bash", "base16-ocean.dark")
+        expected := [("leaf", Color.Rgb(143, 161, 179)), (" --inline", Color.Rgb(191, 97, 106))]
+        assert_equal(colors(lines[0]).take(2), expected)
+
+    it("styles keywords bold where the theme says so"):
+        lines := highlight("fn main() {}\n", "rust", "InspiredGitHub")
+        assert(lines[0][0].style.has(BOLD()))
+        assert_equal(lines[0][0].content, "fn")
+
+    it("carries block comments across lines"):
+        lines := highlight("/* a\nb */ int x;\n", "c", "base16-ocean.dark")
+        assert_equal(lines[1][0].content, "b */")
+        assert_equal(lines[1][0].style.fg, .Some(Color.Rgb(101, 115, 126)))
+
+    it("falls back to base16-ocean.dark for an unknown theme"):
+        assert_equal(default_style("no such theme"), default_style("base16-ocean.dark"))
