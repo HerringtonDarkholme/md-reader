@@ -14,7 +14,8 @@ it("matches leaf's plain output for the whole corpus"):
         name := entry.path.file_stem().unwrap_or("")
         src := read_text!(entry.path).expect("a readable corpus file")
         for width in [80, 40]:
-            golden := read_text!(Path("tests/golden/$name.$width.plain")).unwrap_or("<missing golden>")
+            golden := read_text!(Path("tests/golden/$name.$width.plain"))
+                .unwrap_or("<missing golden>")
             actual := render_inline(src, "md", theme, width, .Plain, true)
             checked += 1
             if actual != golden:

@@ -1,8 +1,9 @@
 ## The inline pipeline shared by `main` and the tests: source in, printed text out.
 
+use pkg.diff.{DiffTheme, RenderOptions, parse_unified_diff, render_unified}
 use pkg.highlight.resolve_language
 use pkg.markdown.{Options, render, toc_lines}
-use pkg.style.{Format, is_blank_line, write_line}
+use pkg.style.{Format, Line, is_blank_line, write_line}
 use pkg.theme.AppTheme
 use std.text.StringBuilder
 
@@ -14,6 +15,15 @@ pub fn is_markdown_extension(ext: string) -> bool:
         "mkd" => true
         _ => false
 
+fn print_lines(lines: List[Line], format: Format, width: usize) -> string:
+    let mut kept = lines
+    while kept.len() > 0 && is_blank_line(&kept[kept.len() - 1]):
+        _ := kept.pop()
+    out := StringBuilder::new()
+    for line in kept:
+        write_line(out, &line, format, width)
+    out.build()
+
 ## Render `src` to the text Leaf's inline writer prints.
 pub fn render_inline(
     src: string,
@@ -23,6 +33,7 @@ pub fn render_inline(
     format: Format,
     code_line_numbers: bool,
     toc: bool = false,
+    link_marker: string = "#",
 ) -> string:
     let source = src
     let file_mode = false
@@ -35,12 +46,23 @@ pub fn render_inline(
         syntax_theme: theme.syntax_theme_name,
         code_line_numbers: code_line_numbers,
         file_mode: file_mode,
+        link_marker: link_marker,
     }
     rendered := render(source, opts)
-    let mut lines = if toc: toc_lines(&rendered.toc, &theme.markdown, width) else: rendered.lines
-    while lines.len() > 0 && is_blank_line(&lines[lines.len() - 1]):
-        _ := lines.pop()
-    out := StringBuilder::new()
-    for line in lines:
-        write_line(out, &line, format, width)
-    out.build()
+    lines := if toc: toc_lines(&rendered.toc, &theme.markdown, width) else: rendered.lines
+    print_lines(lines, format, width)
+
+## Render a unified git diff as Leaf's diff view, statically.
+pub fn render_diff_inline(
+    src: string,
+    theme: &DiffTheme,
+    width: usize,
+    format: Format,
+    line_numbers: bool,
+) -> string:
+    lines := render_unified(
+        parse_unified_diff(src),
+        RenderOptions { width: width, line_numbers: line_numbers },
+        theme,
+    )
+    print_lines(lines, format, width)

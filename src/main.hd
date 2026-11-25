@@ -1,14 +1,30 @@
-## leaf (hd port): render Markdown to the terminal, as `leaf --inline` does.
+## leaf (hd port): render Markdown or a git diff to the terminal, as `leaf --inline` does.
 
-use pkg.app.render_inline
+use pkg.app.{render_diff_inline, render_inline}
+use pkg.config.{
+    CliOverrides,
+    load_config,
+    resolve_code_line_numbers,
+    resolve_hyper_link_prefix,
+    resolve_main_line_numbers,
+    resolve_width,
+    select_theme,
+}
+use pkg.diff.{
+    DiffSpec,
+    apply_diff_positional,
+    is_diff_input,
+    is_diff_spec,
+    parse_diff_spec,
+    run_git_diff,
+}
 use pkg.style.Format
-use pkg.theme.{AppTheme, default_preset, parse_preset, preset_theme}
-use std.cli.{Arg, ArgParser, Args, Parsed}
+use std.cli.{Arg, ArgParser, Args, Parsed, args}
 use std.console.{ConsoleInput, eprintln, print, read_all}
-use std.fs.{FsRead, read_text}
+use std.fs.{FsRead, read_text, stat}
 use std.host.{Env, env}
 use std.path.Path
-use std.process.ExitCode
+use std.process.{ExitCode, Process}
 
 fn VERSION() -> string:
     "1.28.3-hd"
@@ -29,9 +45,11 @@ struct Cli:
     theme: string? = .None
     format: FormatChoice = .Auto
     width: usize? = .None
-    code_line_numbers: bool = true
+    code_line_numbers: bool? = .None
     toc: bool = false
     version: bool = false
+    diff: DiffSpec? = .None
+    diff_spec_explicit: bool = false
 
 fn all_digits(s: string) -> bool:
     if s.is_empty():
@@ -81,23 +99,37 @@ fn apply_inline_spec(cli: &mut Cli, value: string) -> Result[void, string]:
 fn parser() -> *mut ArgParser:
     ArgParser::new(
         "leaf",
-        about="Render Markdown to standard output (the hd port of `leaf --inline`)",
+        about="Render Markdown or a git diff to standard output (the hd port of `leaf --inline`)",
     )
         .arg(
             Arg {
                 name: "file",
                 kind: .Positional,
-                help: "the Markdown file; standard input when absent or `-`",
+                help: "the Markdown file (or a path/revision with --diff); standard input when absent or `-`",
             },
         )
         .arg(
             Arg {
                 name: "theme",
-                help: "color theme preset: arctic, forest, ocean, solarized-dark",
+                help: "color theme: arctic, forest, ocean, solarized-dark, or a custom theme",
             },
         )
         .arg(Arg { name: "inline", help: "output format and width: [ansi|plain][:<width>]" })
         .arg(Arg { name: "width", help: "maximum content width (min: 20)" })
+        .arg(
+            Arg {
+                name: "diff",
+                kind: .Flag,
+                short: 'd',
+                help: "render `git diff`: --diff [working|cached|<ref>] [<path>|<ref>]",
+            },
+        )
+        .arg(
+            Arg {
+                name: "diff-spec",
+                help: "the --diff source; `--diff SPEC` is rewritten to this",
+            },
+        )
         .arg(
             Arg {
                 name: "toc",
@@ -114,11 +146,40 @@ fn parser() -> *mut ArgParser:
         )
         .arg(Arg { name: "version", kind: .Flag, short: 'V', help: "print the version" })
 
+## `--diff SPEC` and `--diff=SPEC` become `--diff --diff-spec SPEC`, since a
+## std.cli option cannot take an optional value.
+fn rewrite_diff_args(argv: List[string]) -> List[string]:
+    let mut out: List[string] = []
+    let i = 0
+    while i < argv.len():
+        a := argv[i]
+        if a == "--":
+            out.extend(argv.slice(i, argv.len()))
+            break
+        if a == "--diff" || a == "-d":
+            out.push("--diff")
+            match argv.get(i + 1):
+                .Some(next) =>
+                    if is_diff_spec(next):
+                        out.push("--diff-spec")
+                        out.push(next)
+                        i += 1
+                .None => pass
+        else if a.starts_with("--diff="):
+            out.push("--diff")
+            out.push("--diff-spec")
+            out.push(a.slice(7, a.len()))
+        else:
+            out.push(a)
+        i += 1
+    out
+
 ## Turn parsed arguments into options. Leaf's `--inline FILE` (no spec) still works:
 ## a value that is not a spec is taken as the file.
 fn cli_from(parsed: Parsed) -> Result[Cli, string]:
     let mut cli = Cli { file: parsed.value("file"), theme: parsed.value("theme") }
-    cli.code_line_numbers = !parsed.flag("no-code-line-numbers")
+    if parsed.flag("no-code-line-numbers"):
+        cli.code_line_numbers = .Some(false)
     cli.version = parsed.flag("version")
     cli.toc = parsed.flag("toc")
     match parsed.value("inline"):
@@ -133,22 +194,14 @@ fn cli_from(parsed: Parsed) -> Result[Cli, string]:
     match parsed.value("width"):
         .Some(w) => cli.width = .Some(parse_width(w)?)
         .None => pass
+    match parsed.value("diff-spec"):
+        .Some(spec) =>
+            cli.diff = .Some(parse_diff_spec(spec)?)
+            cli.diff_spec_explicit = true
+        .None =>
+            if parsed.flag("diff"):
+                cli.diff = .Some(DiffSpec {})
     .Ok(cli)
-
-fn resolve_theme(name: string?, env_theme: string?) -> Result[AppTheme, string]:
-    match name:
-        .Some(n) =>
-            match parse_preset(n):
-                .Some(p) => return .Ok(preset_theme(p))
-                .None => return .Err("Unknown theme: $n")
-        .None => pass
-    match env_theme:
-        .Some(n) =>
-            match parse_preset(n):
-                .Some(p) => return .Ok(preset_theme(p))
-                .None => pass
-        .None => pass
-    .Ok(preset_theme(default_preset()))
 
 fn non_empty(v: string?) -> string?:
     match v:
@@ -156,39 +209,29 @@ fn non_empty(v: string?) -> string?:
             if s.is_empty(): .None else: .Some(s)
         .None => .None
 
-pub fn main!() -> ExitCode $ Args + Console + ConsoleInput + FsRead + Env:
-    parsed := match parser().parse_args():
+fn fail(message: string) -> ExitCode $ Console:
+    eprintln("Error: $message")
+    ExitCode(1)
+
+pub fn main!() -> ExitCode $ Args + Console + ConsoleInput + FsRead + Env + Process:
+    parsed := match parser().parse(rewrite_diff_args(args())):
         .Ok(p) => p
         .Err(error) => return error.exit()
     cli := match cli_from(parsed):
         .Ok(c) => c
-        .Err(message) =>
-            eprintln("Error: $message")
-            return ExitCode(1)
+        .Err(message) => return fail(message)
     if cli.version:
         println("leaf ${VERSION()}")
         return ExitCode(0)
-    theme := match resolve_theme(cli.theme, non_empty(env("LEAF_THEME"))):
+    let (config, warning) = load_config!(&CliOverrides { width: cli.width, theme: cli.theme })
+    match warning:
+        .Some(w) => eprintln("Warning: $w")
+        .None => pass
+    resolved := match select_theme!(cli.theme, &config):
         .Ok(t) => t
-        .Err(message) =>
-            eprintln("Error: $message")
-            return ExitCode(1)
-    let (src, ext) = match cli.file:
-        .Some(path) =>
-            if path == "-":
-                (read_all!().unwrap_or(""), "")
-            else:
-                match read_text!(Path(path)):
-                    .Ok(text) => (text, Path(path).extension().unwrap_or(""))
-                    .Err(error) =>
-                        eprintln("Error: Not a valid file: $path ($error)")
-                        return ExitCode(1)
-        .None => (read_all!().unwrap_or(""), "")
-    if src.is_empty() && ext.is_empty() && cli.file.unwrap_or("-") == "-":
-        println("No content to display")
-        return ExitCode(0)
+        .Err(message) => return fail(message)
     columns := non_empty(env("COLUMNS")).and_then(fn(c): c.parse::[usize]().ok())
-    let width = cli.width.or(columns).unwrap_or(80)
+    let width = resolve_width(cli.width, config.width).or(columns).unwrap_or(80)
     if width < MIN_WIDTH():
         width = MIN_WIDTH()
     no_color := non_empty(env("NO_COLOR")).is_some() || env("TERM").unwrap_or("") == "dumb"
@@ -197,12 +240,59 @@ pub fn main!() -> ExitCode $ Args + Console + ConsoleInput + FsRead + Env:
         .Plain => Format.Plain
         .Auto =>
             if no_color: Format.Plain else: Format.Ansi
-    print(render_inline(src, ext, theme, width, format, cli.code_line_numbers, toc=cli.toc))
+    line_numbers := resolve_main_line_numbers(config.main_line_numbers)
+    # `--diff`: run git, with the positional as a path filter or second revision.
+    match cli.diff:
+        .Some(spec0) =>
+            let mut spec = spec0
+            match cli.file:
+                .Some(arg) =>
+                    exists := match stat!(Path(arg)):
+                        .Ok(.Some(_)) => true
+                        _ => false
+                    apply_diff_positional!(&mut spec, cli.diff_spec_explicit, arg, exists)
+                .None => pass
+            src := match run_git_diff!(&spec):
+                .Ok(text) => text
+                .Err(message) => return fail(message)
+            print(render_diff_inline(src, &resolved.diff, width, format, line_numbers))
+            return ExitCode(0)
+        .None => pass
+    let (src, ext) = match cli.file:
+        .Some(path) =>
+            if path == "-":
+                (read_all!().unwrap_or(""), "")
+            else:
+                match read_text!(Path(path)):
+                    .Ok(text) => (text, Path(path).extension().unwrap_or(""))
+                    .Err(error) => return fail("Not a valid file: $path ($error)")
+        .None => (read_all!().unwrap_or(""), "")
+    if src.is_empty() && ext.is_empty() && cli.file.unwrap_or("-") == "-":
+        println("No content to display")
+        return ExitCode(0)
+    if !cli.toc && is_diff_input(ext, false, src):
+        print(render_diff_inline(src, &resolved.diff, width, format, line_numbers))
+        return ExitCode(0)
+    code_numbers := cli.code_line_numbers.unwrap_or(
+        resolve_code_line_numbers(config.code_line_numbers),
+    )
+    print(
+        render_inline(
+            src,
+            ext,
+            resolved.app,
+            width,
+            format,
+            code_numbers,
+            toc=cli.toc,
+            link_marker=resolve_hyper_link_prefix(&config),
+        ),
+    )
     ExitCode(0)
 
 tests:
     fn cli_of(words: List[string]) -> Result[Cli, string]:
-        match parser().parse(words):
+        match parser().parse(rewrite_diff_args(words)):
             .Ok(parsed) => cli_from(parsed)
             .Err(error) => .Err("$error")
 
@@ -214,3 +304,17 @@ tests:
         assert_equal(cli_of(["--inline", "a.md"]).map(fn(c): c.file), .Ok(.Some("a.md")))
         assert_equal(cli_of(["--width", "5"]).map(fn(c): c.width), .Ok(.Some(20)))
         assert(cli_of(["--bogus"]).is_err())
+
+    it("parses --diff with and without a spec"):
+        assert_equal(
+            cli_of(["--diff"]).map(fn(c): (c.diff, c.diff_spec_explicit)),
+            .Ok((.Some(DiffSpec {}), false)),
+        )
+        assert_equal(
+            cli_of(["-d", "staged", "src"]).map(fn(c): (c.diff, c.file)),
+            .Ok((.Some(DiffSpec { source: .Cached }), .Some("src"))),
+        )
+        assert_equal(
+            cli_of(["--diff", "--width", "50"]).map(fn(c): (c.diff, c.width)),
+            .Ok((.Some(DiffSpec {}), .Some(50))),
+        )
