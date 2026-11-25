@@ -1,9 +1,9 @@
 ## A CommonMark parser that produces the same event stream as
-## pulldown-cmark 0.12 with Leaf's options:
-## `Options::all() - ENABLE_GFM - ENABLE_YAML_STYLE_METADATA_BLOCKS
+## pulldown-cmark 0.12.2 with Leaf 1.28's options:
+## `Options::all() - ENABLE_YAML_STYLE_METADATA_BLOCKS
 ##  - ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS`, which is tables, old-style
 ## footnotes, strikethrough, task lists, smart punctuation, heading
-## attributes, math and definition lists.
+## attributes, math, definition lists and GFM blockquote alerts.
 
 @derive(Eq, Debug)
 pub enum Alignment:
@@ -11,6 +11,15 @@ pub enum Alignment:
     Left
     Center
     Right
+
+## A GFM blockquote alert kind (`> [!NOTE]` and friends).
+@derive(Eq, Debug)
+pub enum BlockQuoteKind:
+    Note
+    Tip
+    Important
+    Warning
+    Caution
 
 @derive(Eq, Debug)
 pub enum LinkType:
@@ -30,7 +39,7 @@ pub enum Tag:
     Paragraph
     ## `level` is 1..=6.
     Heading(level: u8, id: string?, classes: List[string])
-    BlockQuote
+    BlockQuote(kind: BlockQuoteKind?)
     ## `fenced` is false for an indented block; `info` is the whole info string.
     CodeBlock(fenced: bool, info: string)
     HtmlBlock
@@ -56,7 +65,7 @@ pub enum Tag:
 pub enum TagEnd:
     Paragraph
     Heading(level: u8)
-    BlockQuote
+    BlockQuote(kind: BlockQuoteKind?)
     CodeBlock
     HtmlBlock
     List(ordered: bool)
