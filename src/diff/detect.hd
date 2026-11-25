@@ -1,0 +1,148 @@
+## Deciding whether input is a diff (Leaf's `app/mode.rs`).
+
+use super.types.GIT_FILE_HEADER_PREFIXES
+
+fn is_git_file_header(line: string) -> bool:
+    for prefix in GIT_FILE_HEADER_PREFIXES():
+        if line.starts_with(prefix):
+            return true
+    false
+
+## `.diff` and `.patch`, in any case.
+pub fn is_diff_extension(ext: string) -> bool:
+    lower := ext.lower()
+    lower == "diff" || lower == "patch"
+
+pub fn is_markdown_extension(ext: string) -> bool:
+    lower := ext.lower()
+    lower == "md" || lower == "markdown" || lower == "mdown" || lower == "mkd"
+
+fn hex_run(text: string) -> usize:
+    let n = 0
+    for c in text.chars():
+        if c.is_ascii_digit() || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
+            n += 1
+        else:
+            break
+    n
+
+fn starts_diff(line0: string, next: string) -> bool:
+    line := line0.strip_suffix("\r").unwrap_or(line0)
+    if is_git_file_header(line):
+        return true
+    match line.strip_prefix("commit "):
+        .Some(rest) =>
+            sha_len := hex_run(rest)
+            return (sha_len == 40 || sha_len == 64) && sha_len == rest.len()
+        .None => pass
+    match line.strip_prefix("From "):
+        .Some(rest) =>
+            sha_len := hex_run(rest)
+            return sha_len >= 40 && rest.slice(sha_len, rest.len()).starts_with(" ")
+        .None => pass
+    line.starts_with("--- ") && next.starts_with("+++ ")
+
+fn is_ascii_blank(line: string) -> bool:
+    for b in line.bytes():
+        if b != 32 && b != 9 && b != 10 && b != 12 && b != 13:
+            return false
+    true
+
+## A git diff marker on the first nonblank line among the first 16.
+pub fn looks_like_diff(src: string) -> bool:
+    lines := src.split("\n")
+    let i = 0
+    let scanned = 0
+    while scanned < 16 && i < lines.len():
+        line := lines[i]
+        i += 1
+        scanned += 1
+        if is_ascii_blank(line):
+            continue
+        next := lines.get(i).unwrap_or("")
+        return starts_diff(line, next)
+    false
+
+## Whether a file is shown as a diff: forced, by extension, or by content.
+## `ext` is the file extension without the dot, or "" for standard input.
+pub fn is_diff_input(ext: string, forced: bool, src: string) -> bool:
+    if forced || is_diff_extension(ext):
+        return true
+    if ext != "" && (is_markdown_extension(ext) || ext.lower() == "mdx"):
+        return false
+    looks_like_diff(src)
+
+## Standard input detection: the first lines, then any diff header outside a
+## code fence within the first 64 lines.
+pub fn stdin_looks_like_diff(src: string) -> bool:
+    let mut lines: List[string] = []
+    for (n, raw) in src.split("\n").iter().enumerate():
+        if n >= 64:
+            break
+        lines.push(raw.strip_suffix("\r").unwrap_or(raw))
+    if looks_like_diff(lines.join("\n")):
+        return true
+    let in_fence = false
+    let fence_char = ' '
+    let fence_len = 0
+    for i in 0..lines.len():
+        line := lines[i]
+        let indent = 0
+        for c in line.chars():
+            if c != ' ':
+                break
+            indent += 1
+        trimmed := line.slice(indent, line.len())
+        first := trimmed.chars().next()
+        let run = 0
+        match first:
+            .Some(c) if indent <= 3 && (c == '`' || c == '~') =>
+                for d in trimmed.chars():
+                    if d != c:
+                        break
+                    run += 1
+                if !in_fence && run >= 3:
+                    in_fence = true
+                    fence_char = c
+                    fence_len = run
+                    continue
+                if (
+                    in_fence
+                    && c == fence_char
+                    && run >= fence_len
+                    && trimmed.slice(run, trimmed.len()).trim() == ""
+                ):
+                    in_fence = false
+                    continue
+            _ => pass
+        if in_fence:
+            continue
+        next1 := lines.get(i + 1).unwrap_or("")
+        next2 := lines.get(i + 2).unwrap_or("")
+        svn := line.starts_with("Index: ") && next1.starts_with("====") && next2.starts_with("--- ")
+        unified := line.starts_with("--- ") && next1.starts_with("+++ ") && next2.starts_with("@@ ")
+        if is_git_file_header(line) || svn || unified:
+            return true
+    false
+
+tests:
+    it("detects by extension, header, commit and mail lines"):
+        assert(is_diff_input("patch", false, ""))
+        assert(is_diff_input("DIFF", false, "# hi"))
+        assert(!is_diff_input("md", false, "diff --git a/x b/x\n"))
+        assert(is_diff_input("", false, "\n\ndiff --git a/x b/x\n"))
+        assert(is_diff_input("", false, "commit ${"a".repeat(40)}\nAuthor: x\n"))
+        assert(!is_diff_input("", false, "commit ${"a".repeat(39)}\n"))
+        assert(is_diff_input("", false, "From ${"0".repeat(40)} Mon Sep 17 00:00:00 2001\n"))
+        assert(is_diff_input("", false, "--- a\n+++ b\n"))
+        assert(!is_diff_input("", false, "# Title\n\ndiff --git a/x b/x\n"))
+        assert(is_diff_input("txt", true, "# Title"))
+
+    it("only the first nonblank line counts, within 16 lines"):
+        blank := "\n".repeat(16)
+        assert(!looks_like_diff(blank + "diff --git a/x b/x\n"))
+
+    it("stdin finds a later header outside fences"):
+        assert(stdin_looks_like_diff("Some notes\n\ndiff --git a/x b/x\n--- a/x\n"))
+        assert(!stdin_looks_like_diff("Notes\n```\ndiff --git a/x b/x\n```\n"))
+        assert(stdin_looks_like_diff("Intro\n--- a\n+++ b\n@@ -1 +1 @@\n"))

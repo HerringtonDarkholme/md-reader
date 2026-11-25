@@ -12,3 +12,15 @@ pub use self.types.{
     word_diff_side_text,
 }
 pub use self.parser.{parse_unified_diff}
+pub use self.detect.{is_diff_extension, is_diff_input, looks_like_diff, stdin_looks_like_diff}
+pub use self.theme.{DiffTheme, preset_diff_theme}
+pub use self.render.{RenderOptions, render_unified, count_file_changes, mode_change_label}
+pub use self.git.{
+    DiffSource,
+    DiffSpec,
+    apply_diff_positional,
+    git_diff_args,
+    is_diff_spec,
+    parse_diff_spec,
+    run_git_diff,
+}

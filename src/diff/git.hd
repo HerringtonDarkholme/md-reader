@@ -1,0 +1,144 @@
+## `--diff [SPEC] [PATH]`: which `git diff` to run (Leaf's `cli.rs`
+## `parse_diff_spec` and `main.rs` `run_git_diff_subprocess`).
+
+use std.process.{Command, Process, ProcessError, ProcessOutput, ScriptedProcess}
+
+@derive(Eq, Debug)
+pub enum DiffSource:
+    ## `git diff`: the working tree against the index.
+    Working
+    ## `git diff --cached`.
+    Cached
+    ## `git diff REV`.
+    Ref(rev: string)
+    ## `git diff FROM TO`.
+    Revs(from: string, to: string)
+
+@derive(Eq, Debug)
+pub struct DiffSpec:
+    pub source: DiffSource = .Working
+    pub paths: List[string] = []
+
+## Whether the argument after `--diff` is its spec rather than the next option.
+pub fn is_diff_spec(value: string) -> bool:
+    !(value == "" || value.starts_with("-"))
+
+## `cached` / `staged`, `working`, or any revision.
+pub fn parse_diff_spec(value0: string) -> Result[DiffSpec, string]:
+    value := value0.trim()
+    if value == "":
+        return .Err("Empty --diff spec")
+    let source: DiffSource = match value:
+        "cached" => .Cached
+        "staged" => .Cached
+        "working" => .Working
+        other => .Ref(other)
+    .Ok(DiffSpec { source: source })
+
+## The arguments of the `git` command that produces the diff.
+pub fn git_diff_args(spec: &DiffSpec) -> List[string]:
+    let mut args = [
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--submodule=short",
+        "--no-relative",
+        "--no-textconv",
+    ]
+    match spec.source:
+        .Working => pass
+        .Cached => args.push("--cached")
+        .Ref(rev) => args.push(rev)
+        .Revs(from, to) =>
+            args.push(from)
+            args.push(to)
+    if !spec.paths.is_empty():
+        args.push("--")
+        args.extend(spec.paths)
+    args
+
+## Whether `arg` names a commit (`git rev-parse --verify --quiet ARG^{commit}`).
+pub fn is_git_revision!(arg: string) -> bool $ Process:
+    if arg.starts_with("-"):
+        return false
+    command := Command {
+        program: "git",
+        args: ["rev-parse", "--verify", "--quiet", "$arg^{commit}"],
+    }
+    match command.run!():
+        .Ok(output) => output.status == 0
+        .Err(_) => false
+
+## Apply the positional argument given with `--diff`: a second revision when
+## the spec was a revision and `arg` is a commit and not an existing path,
+## otherwise a path filter. `path_exists` is whether `arg` names a file or folder.
+pub fn apply_diff_positional!(
+    spec: &mut DiffSpec,
+    spec_explicit: bool,
+    arg: string,
+    path_exists: bool,
+) -> void $ Process:
+    match spec.source:
+        .Ref(from) if spec_explicit && !path_exists =>
+            if is_git_revision!(arg):
+                spec.source = .Revs(from, arg)
+                return
+        _ => pass
+    spec.paths = [arg]
+
+## Run `git diff` for `spec` and give its output, or the error to print.
+pub fn run_git_diff!(spec: &DiffSpec) -> Result[string, string] $ Process:
+    command := Command { program: "git", args: git_diff_args(spec) }
+    match command.run!():
+        .Ok(output) =>
+            if output.status != 0:
+                trimmed := output.stderr.trim()
+                if trimmed == "":
+                    return .Err("`git diff` failed with status ${output.status}")
+                return .Err(trimmed)
+            .Ok(output.stdout)
+        .Err(.NotFound(_)) => .Err("Failed to spawn `git diff` (is git installed?)")
+        .Err(error) => .Err("Failed to spawn `git diff`: $error")
+
+tests:
+    it("parses specs"):
+        assert_equal(parse_diff_spec("staged"), .Ok(DiffSpec { source: .Cached }))
+        assert_equal(parse_diff_spec(" working "), .Ok(DiffSpec {}))
+        assert_equal(parse_diff_spec("HEAD~2"), .Ok(DiffSpec { source: .Ref("HEAD~2") }))
+        assert(parse_diff_spec("  ").is_err())
+        assert(is_diff_spec("main") && !is_diff_spec("--width") && !is_diff_spec(""))
+
+    it("builds git arguments"):
+        args := git_diff_args(&DiffSpec { source: .Revs("a", "b"), paths: ["src"] })
+        assert_equal(args.slice(0, 3), ["-c", "core.quotePath=false", "diff"])
+        assert_equal(args.slice(args.len() - 4, args.len()), ["a", "b", "--", "src"])
+        assert(git_diff_args(&DiffSpec { source: .Cached }).contains(&"--cached"))
+
+    it("runs git and reports failures"):
+        process := ScriptedProcess::new()
+        process.reply("git", .Ok(ProcessOutput { stdout: "diff --git a/x b/x\n", status: 0 }))
+        process.reply(
+            "git",
+            .Ok(ProcessOutput { stderr: "fatal: bad revision 'nope'\n", status: 128 }),
+        )
+        $.with(Process=process):
+            assert_equal(run_git_diff!(&DiffSpec {}), .Ok("diff --git a/x b/x\n"))
+            assert_equal(
+                run_git_diff!(&DiffSpec { source: .Ref("nope") }),
+                .Err("fatal: bad revision 'nope'"),
+            )
+
+    it("a positional is a second revision only for a commit that is not a path"):
+        process := ScriptedProcess::new()
+        process.reply("git", .Ok(ProcessOutput { status: 0 }))
+        $.with(Process=process):
+            let mut spec = DiffSpec { source: .Ref("main") }
+            apply_diff_positional!(&mut spec, true, "feature", false)
+            assert_equal(spec.source, .Revs("main", "feature"))
+            let mut path_spec = DiffSpec { source: .Ref("main") }
+            apply_diff_positional!(&mut path_spec, true, "src", true)
+            assert_equal(path_spec.paths, ["src"])
