@@ -25,14 +25,6 @@ pub enum BlockQuoteKind:
     Caution
 
 @derive(Eq, Debug)
-pub enum BlockQuoteKind:
-    Note
-    Tip
-    Important
-    Warning
-    Caution
-
-@derive(Eq, Debug)
 pub enum LinkType:
     Inline
     Reference

@@ -1,0 +1,630 @@
+## Sequence diagrams as text, after mmdflux 2.6's sequence parser, compiler,
+## `timeline/sequence/layout.rs` and `render/timeline/text.rs`. Blocks
+## (loop, alt, ...), participant boxes, create and destroy are not supported:
+## such a diagram renders as `.None`.
+
+use pkg.mermaid.canvas.{Canvas, Stroke}
+
+@derive(Eq, Debug)
+enum LineStyle:
+    Solid
+    Dashed
+
+@derive(Eq, Debug)
+enum Head:
+    NoHead
+    Filled
+    Cross
+    Async
+
+@derive(Eq, Debug)
+enum Placement:
+    LeftOf
+    RightOf
+    Over
+
+@derive(Eq, Debug)
+enum Event:
+    Message(from: usize, to: usize, style: LineStyle, head: Head, text: string, number: usize?)
+    Note(placement: Placement, who: List[usize], text: string)
+    ActivateStart(who: usize)
+    ActivateEnd(who: usize)
+
+struct Participant:
+    id: string
+    label: string
+
+struct Model:
+    title: string?
+    participants: List[Participant]
+    events: List[Event]
+
+struct Layout:
+    box_x: usize
+    box_width: usize
+    center_x: usize
+    label: string
+
+struct Activation:
+    who: usize
+    y_start: usize
+    y_end: usize
+    depth: usize
+
+# ---- parsing ----
+
+fn lower_starts(line: string, prefix: string) -> bool:
+    line.lower().starts_with(prefix)
+
+fn keyword_rest(line: string, keyword: string) -> string?:
+    lower := line.lower()
+    if lower == keyword:
+        return .Some("")
+    if lower.starts_with(keyword) && line.len() > keyword.len():
+        rest := line.slice(keyword.len(), line.len())
+        first := rest.chars().next().unwrap_or('x')
+        if first.is_whitespace():
+            return .Some(rest.trim())
+    .None
+
+fn is_block_line(line: string) -> bool:
+    for keyword in [
+        "loop",
+        "alt",
+        "opt",
+        "par",
+        "critical",
+        "break",
+        "rect",
+        "else",
+        "and",
+        "option",
+        "end",
+        "box",
+        "create",
+        "destroy",
+    ]:
+        match keyword_rest(line, keyword):
+            .Some(_) => return true
+            .None => pass
+    false
+
+struct Arrow:
+    syntax: string
+    style: LineStyle
+    head: Head
+
+fn arrows() -> List[Arrow]:
+    [
+        Arrow { syntax: "-->>", style: .Dashed, head: .Filled },
+        Arrow { syntax: "->>", style: .Solid, head: .Filled },
+        Arrow { syntax: "-->", style: .Dashed, head: .NoHead },
+        Arrow { syntax: "->", style: .Solid, head: .NoHead },
+        Arrow { syntax: "--x", style: .Dashed, head: .Cross },
+        Arrow { syntax: "-x", style: .Solid, head: .Cross },
+        Arrow { syntax: "--)", style: .Dashed, head: .Async },
+        Arrow { syntax: "-)", style: .Solid, head: .Async },
+    ]
+
+struct Compiler:
+    participants: List[Participant]
+    events: List[Event]
+    next_number: usize = 1
+    step: usize = 1
+    numbering: bool = false
+
+impl Compiler:
+    fn index_of(&self, id: string) -> usize?:
+        for (i, p) in self.participants.iter().enumerate():
+            if p.id == id:
+                return .Some(i)
+        .None
+
+    fn ensure(&mut self, id: string) -> usize:
+        match self.index_of(id):
+            .Some(i) => i
+            .None =>
+                self.participants.push(Participant { id: id, label: id })
+                self.participants.len() - 1
+
+    fn number(&mut self) -> usize?:
+        if !self.numbering:
+            return .None
+        n := self.next_number
+        self.next_number = n + (if self.step == 0: 1 else: self.step)
+        .Some(n)
+
+fn parse_participant(line: string) -> (string, string)?:
+    lower := line.lower()
+    let rest = ""
+    if lower.starts_with("participant ") || lower.starts_with("participant\t"):
+        rest = line.slice(11, line.len()).trim()
+    else if lower.starts_with("actor ") || lower.starts_with("actor\t"):
+        rest = line.slice(5, line.len()).trim()
+    else:
+        return .None
+    if rest == "":
+        return .None
+    match rest.lower().find(" as "):
+        .Some(pos) =>
+            id := rest.slice(0, pos).trim()
+            alias := rest.slice(pos + 4, rest.len()).trim()
+            if id != "" && alias != "":
+                return .Some((id, alias))
+        .None => pass
+    .Some((rest, rest))
+
+fn parse_autonumber(line: string, compiler: &mut Compiler) -> bool:
+    let .Some(rest) = keyword_rest(line, "autonumber") else:
+        return false
+    if rest == "":
+        compiler.numbering = true
+        compiler.step = 1
+        return true
+    if rest.lower() == "off":
+        compiler.numbering = false
+        return true
+    parts := rest.split_whitespace()
+    if parts.len() > 2:
+        return false
+    let .Ok(start) = parts[0].parse::[usize]() else:
+        return false
+    let step = 1
+    if parts.len() == 2:
+        match parts[1].parse::[usize]():
+            .Ok(s) => step = s
+            .Err(_) => return false
+    compiler.next_number = start
+    compiler.step = step
+    compiler.numbering = true
+    true
+
+fn parse_title(line: string) -> string?:
+    match keyword_rest(line, "title"):
+        .Some(t) =>
+            return if t == "": .None else: .Some(t)
+        .None => pass
+    if line.lower().starts_with("title:"):
+        t := line.slice(6, line.len()).trim()
+        return if t == "": .None else: .Some(t)
+    .None
+
+fn parse_note(line: string, compiler: &Compiler) -> Result[Event?, string]:
+    lower := line.lower()
+    let placement: Placement = .Over
+    let rest = ""
+    if lower.starts_with("note left of "):
+        placement = .LeftOf
+        rest = line.slice(13, line.len())
+    else if lower.starts_with("note right of "):
+        placement = .RightOf
+        rest = line.slice(14, line.len())
+    else if lower.starts_with("note over "):
+        placement = .Over
+        rest = line.slice(10, line.len())
+    else:
+        return .Ok(.None)
+    let .Some(colon) = rest.find(":") else:
+        return .Ok(.None)
+    names := rest.slice(0, colon).trim()
+    text := rest.slice(colon + 1, rest.len()).trim()
+    if names == "" || text == "":
+        return .Ok(.None)
+    let mut who: List[usize] = []
+    for name in names.split(","):
+        n := name.trim()
+        if n == "":
+            continue
+        match compiler.index_of(n):
+            .Some(i) => who.push(i)
+            .None => return .Err("unknown participant")
+    if who.is_empty():
+        return .Ok(.None)
+    match placement:
+        .Over =>
+            if who.len() > 2:
+                return .Err("too many")
+        _ =>
+            if who.len() != 1:
+                return .Err("one participant")
+    .Ok(.Some(Event.Note(placement, who, text)))
+
+fn parse_message(line: string, compiler: &mut Compiler) -> bool:
+    for arrow in arrows():
+        let .Some(pos) = line.find(arrow.syntax) else:
+            continue
+        from := line.slice(0, pos).trim()
+        let rest = line.slice(pos + arrow.syntax.len(), line.len()).trim()
+        if from == "":
+            continue
+        let modifier = 0
+        if rest.starts_with("+"):
+            modifier = 1
+            rest = rest.slice(1, rest.len())
+        else if rest.starts_with("-"):
+            modifier = 2
+            rest = rest.slice(1, rest.len())
+        let to = rest
+        let text = ""
+        match rest.find(":"):
+            .Some(colon) =>
+                to = rest.slice(0, colon).trim()
+                text = rest.slice(colon + 1, rest.len()).trim()
+            .None => pass
+        if to == "":
+            continue
+        from_idx := compiler.ensure(from)
+        to_idx := compiler.ensure(to)
+        number := compiler.number()
+        compiler.events.push(.Message(from_idx, to_idx, arrow.style, arrow.head, text, number))
+        if modifier == 1:
+            compiler.events.push(.ActivateStart(to_idx))
+        else if modifier == 2:
+            compiler.events.push(.ActivateEnd(from_idx))
+        return true
+    false
+
+fn compile(source: string) -> Model?:
+    let mut lines: List[string] = []
+    for raw in source.lines():
+        lines.push(raw.trim())
+    let i = 0
+    if i < lines.len() && lines[i] == "---":
+        i += 1
+        while i < lines.len() && lines[i] != "---":
+            i += 1
+        i += 1
+    while i < lines.len() && (lines[i] == "" || lines[i].starts_with("%%")):
+        i += 1
+    if i >= lines.len() || lines[i].lower() != "sequencediagram":
+        return .None
+    body := lines.slice(i + 1, lines.len())
+    let mut compiler = Compiler { participants: [], events: [] }
+    let title: string? = .None
+    # first pass: explicit participants and the title
+    for line in body:
+        if line == "" || line.starts_with("%%"):
+            continue
+        match parse_participant(line):
+            .Some((id, label)) =>
+                match compiler.index_of(id):
+                    .Some(idx) => compiler.participants[idx].label = label
+                    .None => compiler.participants.push(Participant { id: id, label: label })
+            .None => pass
+        match parse_title(line):
+            .Some(t) => title = .Some(t)
+            .None => pass
+    for line in body:
+        if line == "" || line.starts_with("%%"):
+            continue
+        if parse_autonumber(line, &mut compiler):
+            continue
+        if parse_title(line).is_some():
+            continue
+        if is_block_line(line):
+            return .None
+        if parse_participant(line).is_some():
+            continue
+        match keyword_rest(line, "activate"):
+            .Some(who) =>
+                if who != "":
+                    idx := compiler.ensure(who)
+                    compiler.events.push(.ActivateStart(idx))
+                    continue
+            .None => pass
+        match keyword_rest(line, "deactivate"):
+            .Some(who) =>
+                if who != "":
+                    idx := compiler.ensure(who)
+                    compiler.events.push(.ActivateEnd(idx))
+                    continue
+            .None => pass
+        match parse_note(line, &compiler):
+            .Err(_) => return .None
+            .Ok(.Some(note)) =>
+                compiler.events.push(note)
+                continue
+            .Ok(.None) => pass
+        _ := parse_message(line, &mut compiler)
+    .Some(Model { title: title, participants: compiler.participants, events: compiler.events })
+
+# ---- layout and drawing ----
+
+MIN_GAP := 20
+LABEL_PADDING := 4
+SELF_WIDTH := 4
+
+fn label_text(text: string, number: usize?) -> string:
+    match number:
+        .Some(n) =>
+            if text == "": "$n." else: "$n. $text"
+        .None => text
+
+fn participant_gap(model: &Model) -> usize:
+    let longest = 0
+    for event in model.events:
+        match event:
+            .Message(from, to, _, _, text, number) =>
+                if from != to:
+                    prefix := match number:
+                        .Some(n) => "$n. ".len()
+                        .None => 0
+                    if text.len() + prefix > longest:
+                        longest = text.len() + prefix
+            _ => pass
+    if longest + LABEL_PADDING > MIN_GAP: longest + LABEL_PADDING else: MIN_GAP
+
+fn left_note_margin(model: &Model) -> usize:
+    let mut centers: List[usize] = []
+    let x = 1
+    for (i, p) in model.participants.iter().enumerate():
+        bw := p.label.len() + 4
+        centers.push(x + bw / 2)
+        if i + 1 < model.participants.len():
+            next_bw := model.participants[i + 1].label.len() + 4
+            x = centers[i] + MIN_GAP - next_bw / 2
+    let overhang = 0
+    for event in model.events:
+        match event:
+            .Note(.LeftOf, who, text) =>
+                needed := text.len() + 4 + 1
+                center := centers[who[0]]
+                if needed > center && needed - center > overhang:
+                    overhang = needed - center
+            _ => pass
+    overhang
+
+fn note_box(
+    placement: Placement,
+    who: &List[usize],
+    text: string,
+    layouts: &List[Layout],
+) -> (usize, usize):
+    min_w := text.len() + 4
+    match placement:
+        .LeftOf =>
+            c := layouts[who[0]].center_x
+            (if c > min_w + 1: c - (min_w + 1) else: 0, min_w)
+        .RightOf => (layouts[who[0]].center_x + 2, min_w)
+        .Over =>
+            if who.len() == 2:
+                c1 := layouts[who[0]].center_x
+                c2 := layouts[who[1]].center_x
+                left := if c1 < c2: c1 else: c2
+                right := if c1 < c2: c2 else: c1
+                span := if min_w > right - left + 4: min_w else: right - left + 4
+                mid := (left + right) / 2
+                (if mid > span / 2: mid - span / 2 else: 0, span)
+            else:
+                c := layouts[who[0]].center_x
+                (if c > min_w / 2: c - min_w / 2 else: 0, min_w)
+
+fn row_right(event: &Event, layouts: &List[Layout]) -> usize:
+    match event:
+        .Message(from, to, _, _, text, number) =>
+            fx := layouts[from].center_x
+            if from == to:
+                return fx + SELF_WIDTH + 2 + label_text(text, number).len()
+            tx := layouts[to].center_x
+            left := if fx < tx: fx else: tx
+            right := if fx > tx: fx else: tx
+            needed := left + 1 + label_text(text, number).len()
+            if needed > right: needed else: right
+        .Note(placement, who, text) =>
+            let (x, w) = note_box(placement, &who, text, layouts)
+            x + w - 1
+        _ => 0
+
+## Render a sequence diagram, or `.None` when it uses unsupported syntax.
+pub fn render(source: string) -> string?:
+    let .Some(model) = compile(source) else:
+        return .None
+    if model.participants.is_empty():
+        return .None
+    title_offset := if model.title.is_some(): 2 else: 0
+    gap := participant_gap(&model)
+    margin := left_note_margin(&model)
+    let mut layouts: List[Layout] = []
+    let x = 1 + margin
+    for (i, p) in model.participants.iter().enumerate():
+        bw := p.label.len() + 4
+        center := x + bw / 2
+        layouts.push(Layout { box_x: x, box_width: bw, center_x: center, label: p.label })
+        if i + 1 < model.participants.len():
+            next_bw := model.participants[i + 1].label.len() + 4
+            x = center + gap - next_bw / 2
+    header_y := title_offset
+    let cursor = header_y + 3 + 1
+    let last_message_y = cursor
+    let mut rows: List[(usize, Event)] = []
+    let mut stacks: List[List[(usize, usize)]] = [for _ in model.participants => []]
+    let mut depths: List[usize] = [for _ in model.participants => 0]
+    let mut activations: List[Activation] = []
+    for event in model.events:
+        match event:
+            .Message(from, to, _, _, _, _) =>
+                last_message_y = cursor
+                rows.push((cursor, event))
+                cursor += if from == to: 3 + 1 else: 2
+            .Note(_, _, _) =>
+                rows.push((cursor, event))
+                cursor += 4
+            .ActivateStart(who) =>
+                stacks[who].push((last_message_y, depths[who]))
+                depths[who] += 1
+            .ActivateEnd(who) =>
+                match stacks[who].pop():
+                    .Some((y_start, depth)) =>
+                        y_end := if last_message_y > y_start: last_message_y else: y_start
+                        activations.push(
+                            Activation { who: who, y_start: y_start, y_end: y_end, depth: depth },
+                        )
+                        depths[who] = if depths[who] > 0: depths[who] - 1 else: 0
+                    .None => pass
+    for (who, stack) in stacks.iter().enumerate():
+        let mut open = stack
+        while true:
+            let .Some((y_start, depth)) = open.pop() else:
+                break
+            bottom := if cursor > 0: cursor - 1 else: 0
+            activations.push(
+                Activation {
+                    who: who,
+                    y_start: y_start,
+                    y_end: if bottom > y_start: bottom else: y_start,
+                    depth: depth,
+                }
+            )
+    let right = 0
+    for l in layouts:
+        if l.box_x + l.box_width > right:
+            right = l.box_x + l.box_width
+    for (_, event) in rows:
+        r := row_right(&event, &layouts)
+        if r > right:
+            right = r
+    match model.title:
+        .Some(t) =>
+            if t.len() > right:
+                right = t.len()
+        .None => pass
+    width := right + 2
+    height := cursor
+    let mut canvas = Canvas::new(width, height)
+    match model.title:
+        .Some(t) =>
+            canvas.write_str((if width > t.len(): width - t.len() else: 0) / 2, 0, t)
+        .None => pass
+    for l in layouts:
+        draw_header(&mut canvas, &l, header_y)
+    for l in layouts:
+        for y in (header_y + 3)..cursor:
+            canvas.connect(l.center_x, y, true, true, false, false, .Solid)
+    for a in activations:
+        x := layouts[a.who].center_x + a.depth
+        for y in a.y_start..(a.y_end + 1):
+            canvas.set(x, y, '║')
+    for (y, event) in rows:
+        match event:
+            .Message(from, to, style, head, text, number) =>
+                fx := layouts[from].center_x
+                if from == to:
+                    draw_self(&mut canvas, fx, y, label_text(text, number), head)
+                else:
+                    draw_message(
+                        &mut canvas,
+                        fx,
+                        layouts[to].center_x,
+                        y,
+                        label_text(text, number),
+                        style,
+                        head,
+                    )
+            .Note(placement, who, text) =>
+                draw_note(&mut canvas, &layouts, placement, &who, y, text)
+            _ => pass
+    .Some(canvas.render())
+
+fn draw_header(canvas: &mut Canvas, l: &Layout, y: usize) -> void:
+    x := l.box_x
+    w := l.box_width
+    canvas.set(x, y, '┌')
+    canvas.set(x + w - 1, y, '┐')
+    canvas.set(x, y + 1, '│')
+    canvas.set(x + 1, y + 1, ' ')
+    canvas.write_str(x + 2, y + 1, l.label)
+    canvas.set(x + 2 + l.label.len(), y + 1, ' ')
+    canvas.set(x + w - 1, y + 1, '│')
+    canvas.set(x, y + 2, '└')
+    canvas.set(x + w - 1, y + 2, '┘')
+    for i in 1..(w - 1):
+        canvas.set(x + i, y, '─')
+        canvas.set(x + i, y + 2, '─')
+    canvas.set(l.center_x, y + 2, '┬')
+
+fn arrow_char(head: Head, left_to_right: bool) -> char?:
+    match head:
+        .NoHead => .None
+        .Filled =>
+            .Some(if left_to_right: '>' else: '<')
+        .Cross => .Some('x')
+        .Async =>
+            .Some(if left_to_right: ')' else: '(')
+
+fn draw_message(
+    canvas: &mut Canvas,
+    from_x: usize,
+    to_x: usize,
+    y: usize,
+    label: string,
+    style: LineStyle,
+    head: Head,
+) -> void:
+    ltr := to_x > from_x
+    start := if ltr: from_x + 1 else: to_x + 1
+    end := if ltr: to_x else: from_x
+    line := match style:
+        .Solid => '─'
+        .Dashed => '┄'
+    for x in start..end:
+        canvas.set(x, y, line)
+    ac := arrow_char(head, ltr)
+    match ac:
+        .Some(c) =>
+            canvas.set(if ltr: end - 1 else: start, y, c)
+        .None => pass
+    if label != "":
+        offset := if !ltr && ac.is_some(): 2 else: 1
+        canvas.write_str(start + offset, y, label)
+
+fn draw_self(canvas: &mut Canvas, center_x: usize, y: usize, label: string, head: Head) -> void:
+    arm := center_x + SELF_WIDTH
+    canvas.set(center_x, y, '├')
+    for x in (center_x + 1)..arm:
+        canvas.set(x, y, '─')
+        canvas.set(x, y + 2, '─')
+    canvas.set(arm, y, '┐')
+    if label != "":
+        canvas.write_str(arm + 2, y, label)
+    canvas.set(arm, y + 1, '│')
+    canvas.set(center_x, y + 2, arrow_char(head, false).unwrap_or('├'))
+    canvas.set(arm, y + 2, '┘')
+
+fn draw_note(
+    canvas: &mut Canvas,
+    layouts: &List[Layout],
+    placement: Placement,
+    who: &List[usize],
+    y: usize,
+    text: string,
+) -> void:
+    let (bx, bw) = note_box(placement, who, text, layouts)
+    canvas.set(bx, y, '┌')
+    canvas.set(bx + bw - 1, y, '┐')
+    canvas.set(bx, y + 1, '│')
+    canvas.set(bx + bw - 1, y + 1, '│')
+    canvas.set(bx, y + 2, '└')
+    canvas.set(bx + bw - 1, y + 2, '┘')
+    for i in 1..(bw - 1):
+        canvas.set(bx + i, y, '─')
+        canvas.set(bx + i, y + 1, ' ')
+        canvas.set(bx + i, y + 2, '─')
+    canvas.write_str(bx + 1 + (bw - 2 - text.len()) / 2, y + 1, text)
+
+tests:
+    it("renders messages between two participants"):
+        out := render(
+            "sequenceDiagram\n    participant A\n    participant B\n    A->>B: request\n    B->>A: response",
+        )
+        assert_equal(
+            out,
+            .Some(
+                "┌───┐               ┌───┐\n│ A │               │ B │\n└─┬─┘               └─┬─┘\n  │                   │\n  │─request──────────>│\n  │                   │\n  │<─response─────────│\n  │                   │",
+            ),
+        )
+
+    it("refuses blocks"):
+        assert_equal(
+            render("sequenceDiagram\n    loop Every minute\n    A->>B: hi\n    end"),
+            .None,
+        )
