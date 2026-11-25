@@ -1,0 +1,105 @@
+## A CommonMark parser that produces the same event stream as
+## pulldown-cmark 0.12 with Leaf's options:
+## `Options::all() - ENABLE_GFM - ENABLE_YAML_STYLE_METADATA_BLOCKS
+##  - ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS`, which is tables, old-style
+## footnotes, strikethrough, task lists, smart punctuation, heading
+## attributes, math and definition lists.
+
+@derive(Eq, Debug)
+pub enum Alignment:
+    None
+    Left
+    Center
+    Right
+
+@derive(Eq, Debug)
+pub enum LinkType:
+    Inline
+    Reference
+    ReferenceUnknown
+    Collapsed
+    CollapsedUnknown
+    Shortcut
+    ShortcutUnknown
+    Autolink
+    Email
+    WikiLink
+
+@derive(Eq, Debug)
+pub enum Tag:
+    Paragraph
+    ## `level` is 1..=6.
+    Heading(level: u8, id: string?, classes: List[string])
+    BlockQuote
+    ## `fenced` is false for an indented block; `info` is the whole info string.
+    CodeBlock(fenced: bool, info: string)
+    HtmlBlock
+    ## `.Some(start)` for an ordered list.
+    List(start: u64?)
+    Item
+    FootnoteDefinition(label: string)
+    DefinitionList
+    DefinitionListTitle
+    DefinitionListDefinition
+    Table(aligns: List[Alignment])
+    TableHead
+    TableRow
+    TableCell
+    Emphasis
+    Strong
+    Strikethrough
+    Link(link_type: LinkType, dest: string, title: string, id: string)
+    Image(link_type: LinkType, dest: string, title: string, id: string)
+
+## The matching end of a `Tag`.
+@derive(Eq, Debug)
+pub enum TagEnd:
+    Paragraph
+    Heading(level: u8)
+    BlockQuote
+    CodeBlock
+    HtmlBlock
+    List(ordered: bool)
+    Item
+    FootnoteDefinition
+    DefinitionList
+    DefinitionListTitle
+    DefinitionListDefinition
+    Table
+    TableHead
+    TableRow
+    TableCell
+    Emphasis
+    Strong
+    Strikethrough
+    Link
+    Image
+
+@derive(Eq, Debug)
+pub enum Event:
+    Start(tag: Tag)
+    End(tag: TagEnd)
+    Text(text: string)
+    Code(text: string)
+    InlineMath(text: string)
+    DisplayMath(text: string)
+    Html(text: string)
+    InlineHtml(text: string)
+    FootnoteReference(label: string)
+    SoftBreak
+    HardBreak
+    Rule
+    TaskListMarker(checked: bool)
+
+## An event with the byte range of source it came from, as
+## pulldown-cmark's `into_offset_iter` gives.
+@derive(Eq, Debug)
+pub struct Spanned:
+    pub event: Event
+    pub start: usize
+    pub end: usize
+
+## Parse `src` into events. (Implementation in progress.)
+pub fn parse(src: string) -> List[Spanned]:
+    _ := src
+    []

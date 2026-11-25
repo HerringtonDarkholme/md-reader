@@ -1,0 +1,7 @@
+[package]
+name = "uwdump"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+unicode-width = "=0.2.2"
+unicode-segmentation = "=1.12.0"

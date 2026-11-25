@@ -1,0 +1,216 @@
+## Terminal styling: colors, styles, spans and lines (ratatui's model), and
+## the ANSI / plain writers from Leaf's `inline.rs`.
+
+use std.text.StringBuilder
+use pkg.width.clusters
+
+@derive(Eq, Debug)
+pub enum Color:
+    Reset
+    Black
+    Red
+    Green
+    Yellow
+    Blue
+    Magenta
+    Cyan
+    Gray
+    DarkGray
+    LightRed
+    LightGreen
+    LightYellow
+    LightBlue
+    LightMagenta
+    LightCyan
+    White
+    Indexed(n: u8)
+    Rgb(r: u8, g: u8, b: u8)
+
+pub fn rgb(r: u8, g: u8, b: u8) -> Color:
+    Color.Rgb(r, g, b)
+
+## Modifier bits, as in ratatui.
+pub fn BOLD() -> u16:
+    1
+pub fn DIM() -> u16:
+    2
+pub fn ITALIC() -> u16:
+    4
+pub fn UNDERLINED() -> u16:
+    8
+pub fn REVERSED() -> u16:
+    64
+pub fn CROSSED_OUT() -> u16:
+    256
+
+@derive(Eq, Debug)
+pub struct Style:
+    pub fg: Color? = .None
+    pub bg: Color? = .None
+    pub add: u16 = 0
+    pub sub: u16 = 0
+
+impl Style:
+    pub fn new() -> Style:
+        Style {}
+    pub fn fg(c: Color) -> Style:
+        Style { fg: .Some(c) }
+    pub fn with_fg(self, c: Color) -> Style:
+        Style { ...self, fg: .Some(c) }
+    pub fn with_bg(self, c: Color) -> Style:
+        Style { ...self, bg: .Some(c) }
+    pub fn add_mod(self, m: u16) -> Style:
+        Style { ...self, add: self.add | m, sub: self.sub & (m ^ 0xFFFF) }
+    pub fn remove_mod(self, m: u16) -> Style:
+        Style { ...self, add: self.add & (m ^ 0xFFFF), sub: self.sub | m }
+    pub fn bold(self) -> Style:
+        self.add_mod(BOLD())
+    pub fn italic(self) -> Style:
+        self.add_mod(ITALIC())
+    pub fn has(&self, m: u16) -> bool:
+        (self.add & m) != 0
+    ## ratatui `Style::patch`: `other` wins where it says something.
+    pub fn patch(self, other: Style) -> Style:
+        Style {
+            fg: other.fg.or(self.fg),
+            bg: other.bg.or(self.bg),
+            add: (self.add & (other.sub ^ 0xFFFF)) | other.add,
+            sub: (self.sub & (other.add ^ 0xFFFF)) | other.sub,
+        }
+
+@derive(Eq, Debug)
+pub struct Span:
+    pub content: string
+    pub style: Style = Style {}
+
+impl Span:
+    pub fn raw(text: string) -> Span:
+        Span { content: text }
+    pub fn styled(text: string, style: Style) -> Span:
+        Span { content: text, style: style }
+
+@derive(Eq, Debug)
+pub struct Line:
+    pub spans: List[Span] = []
+
+impl Line:
+    pub fn empty() -> Line:
+        Line {}
+    pub fn raw(text: string) -> Line:
+        Line { spans: [Span::raw(text)] }
+    pub fn of(spans: List[Span]) -> Line:
+        Line { spans: spans }
+    pub fn plain(&self) -> string:
+        out := StringBuilder::new()
+        for span in self.spans:
+            out.push(span.content)
+        out.build()
+
+## A line is blank when it has no spans or only whitespace text.
+pub fn is_blank_line(line: &Line) -> bool:
+    for span in line.spans:
+        if span.content.trim() != "":
+            return false
+    true
+
+# ---- writers (inline.rs) ----
+
+pub enum Format:
+    Ansi
+    Plain
+
+fn named_code(color: Color, bg: bool) -> string?:
+    let base: u32 = match color:
+        .Black => 30
+        .Red => 31
+        .Green => 32
+        .Yellow => 33
+        .Blue => 34
+        .Magenta => 35
+        .Cyan => 36
+        .Gray => 37
+        .DarkGray => 90
+        .LightRed => 91
+        .LightGreen => 92
+        .LightYellow => 93
+        .LightBlue => 94
+        .LightMagenta => 95
+        .LightCyan => 96
+        .White => 97
+        _ => return .None
+    .Some(if bg: "${base + 10}" else: "$base")
+
+fn color_code(color: Color, bg: bool) -> string:
+    match named_code(color, bg):
+        .Some(code) => return code
+        .None => pass
+    head := if bg: "48" else: "38"
+    match color:
+        .Indexed(n) => "$head;5;$n"
+        .Rgb(r, g, b) => "$head;2;$r;$g;$b"
+        _ => ""
+
+fn not_reset(c: Color?) -> Color?:
+    match c:
+        .Some(.Reset) => .None
+        other => other
+
+fn sgr(fg: Color?, bg: Color?, mods: u16) -> string:
+    let mut parts: List[string] = []
+    match fg:
+        .Some(c) => parts.push(color_code(c, false))
+        .None => pass
+    match bg:
+        .Some(c) => parts.push(color_code(c, true))
+        .None => pass
+    if (mods & BOLD()) != 0:
+        parts.push("1")
+    if (mods & ITALIC()) != 0:
+        parts.push("3")
+    if (mods & UNDERLINED()) != 0:
+        parts.push("4")
+    if (mods & CROSSED_OUT()) != 0:
+        parts.push("9")
+    "\u{1b}[" + parts.join(";") + "m"
+
+## One line, hard-wrapped at `max_width` columns, as Leaf's inline writer does.
+pub fn write_line(out: *mut StringBuilder, line: &Line, format: Format, max_width: usize) -> void:
+    ansi := match format:
+        .Ansi => true
+        .Plain => false
+    reset := "\u{1b}[0m"
+    let col = 0
+    for span in line.spans:
+        fg := not_reset(span.style.fg)
+        bg := not_reset(span.style.bg)
+        mods := span.style.add
+        styled := ansi && (fg.is_some() || bg.is_some() || mods != 0)
+        open := if styled: sgr(fg, bg, mods) else: ""
+        out.push(open)
+        for (cluster, w) in clusters(span.content):
+            if col + w > max_width && col > 0:
+                if styled:
+                    out.push(reset)
+                out.push("\n")
+                col = 0
+                out.push(open)
+            out.push(cluster)
+            col += w
+        if styled:
+            out.push(reset)
+    if ansi:
+        out.push(reset)
+    out.push("\n")
+
+tests:
+    it("patch lets the newer style win and merges modifiers"):
+        a := Style::fg(.Red).bold()
+        b := Style::fg(.Blue).italic()
+        p := a.patch(b)
+        assert_equal(p.fg, .Some(Color.Blue))
+        assert(p.has(BOLD()) && p.has(ITALIC()))
+        assert_equal(a.patch(Style::new().remove_mod(BOLD())).has(BOLD()), false)
+
+    it("builds SGR sequences like Leaf"):
+        assert_equal(sgr(.Some(.Rgb(1, 2, 3)), .None, BOLD() | ITALIC()), "\u{1b}[38;2;1;2;3;1;3m")
+        assert_equal(sgr(.Some(.Red), .Some(.Indexed(4)), 0), "\u{1b}[31;48;5;4m")
