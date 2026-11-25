@@ -24,6 +24,12 @@ fn emit(name: &str, rs: &[(u32, u32, u8)], skip: u8) {
     println!("\n    ]\n");
 }
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        use unicode_width::UnicodeWidthStr;
+        for p in args { let t = std::fs::read_to_string(p).unwrap(); for g in t.graphemes(true) { if g != "\n" { println!("{:?} {}", g, g.width()); } } }
+        return;
+    }
     // width: 0, 1, 2 (None -> 0 for controls)
     let w = ranges(|c| c.width().unwrap_or(0) as u8);
     emit("width_table", &w, 1);

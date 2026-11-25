@@ -1,0 +1,12 @@
+## Print each grapheme cluster of a file with its width, one per line (for tools/uwdump).
+use pkg.width.clusters
+use std.cli.{Args, args}
+use std.fs.{FsRead, read_text}
+use std.path.Path
+
+pub fn main!() -> void $ Args + Console + FsRead:
+    for path in args():
+        text := read_text!(Path(path)).unwrap_or("")
+        for (cluster, w) in clusters(text):
+            if cluster != "\n":
+                println("${debug(cluster)} $w")

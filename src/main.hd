@@ -1,7 +1,7 @@
 ## leaf (hd port): render Markdown to the terminal, as `leaf --inline` does.
 
 use pkg.highlight.resolve_language
-use pkg.markdown.{Options, render}
+use pkg.markdown.{Options, render, toc_lines}
 use pkg.style.{Format, Line, is_blank_line, write_line}
 use pkg.theme.{AppTheme, default_preset, parse_preset, preset_theme}
 use std.cli.{Arg, ArgParser, Args, Parsed}
@@ -30,6 +30,7 @@ struct Cli:
     format: FormatChoice = .Auto
     width: usize? = .None
     code_line_numbers: bool = true
+    toc: bool = false
     version: bool = false
 
 fn all_digits(s: string) -> bool:
@@ -82,6 +83,7 @@ fn parser() -> *mut ArgParser:
         .arg(Arg { name: "theme", help: "color theme preset: arctic, forest, ocean, solarized-dark" })
         .arg(Arg { name: "inline", help: "output format and width: [ansi|plain][:<width>]" })
         .arg(Arg { name: "width", help: "maximum content width (min: 20)" })
+        .arg(Arg { name: "toc", kind: .Flag, help: "print the table of contents instead of the document" })
         .arg(Arg { name: "no-code-line-numbers", kind: .Flag, help: "hide line numbers in code blocks" })
         .arg(Arg { name: "version", kind: .Flag, short: 'V', help: "print the version" })
 
@@ -91,6 +93,7 @@ fn cli_from(parsed: Parsed) -> Result[Cli, string]:
     let mut cli = Cli { file: parsed.value("file"), theme: parsed.value("theme") }
     cli.code_line_numbers = !parsed.flag("no-code-line-numbers")
     cli.version = parsed.flag("version")
+    cli.toc = parsed.flag("toc")
     match parsed.value("inline"):
         .Some(spec) =>
             if is_inline_spec(spec):
@@ -134,14 +137,15 @@ fn non_empty(v: string?) -> string?:
         .None => .None
 
 ## Render `src` to the text Leaf's inline writer prints.
-pub fn render_inline(src: string, ext: string, theme: AppTheme, width: usize, format: Format, code_line_numbers: bool) -> string:
+pub fn render_inline(src: string, ext: string, theme: AppTheme, width: usize, format: Format, code_line_numbers: bool, toc: bool = false) -> string:
     let source = src
     let file_mode = false
     if !ext.is_empty() && !is_markdown_extension(ext) && resolve_language(ext).is_some():
         source = "````$ext\n$src\n````"
         file_mode = true
     opts := Options { width: width, theme: theme.markdown, syntax_theme: theme.syntax_theme_name, code_line_numbers: code_line_numbers, file_mode: file_mode }
-    let mut lines = render(source, opts).lines
+    rendered := render(source, opts)
+    let mut lines = if toc: toc_lines(&rendered.toc, &theme.markdown, width) else: rendered.lines
     while lines.len() > 0 && is_blank_line(&lines[lines.len() - 1]):
         _ := lines.pop()
     out := StringBuilder::new()
@@ -189,7 +193,7 @@ pub fn main!() -> ExitCode $ Args + Console + ConsoleInput + FsRead + Env:
         .Ansi => Format.Ansi
         .Plain => Format.Plain
         .Auto => if no_color: Format.Plain else: Format.Ansi
-    print(render_inline(src, ext, theme, width, format, cli.code_line_numbers))
+    print(render_inline(src, ext, theme, width, format, cli.code_line_numbers, toc=cli.toc))
     ExitCode(0)
 
 tests:

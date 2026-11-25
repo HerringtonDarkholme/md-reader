@@ -7,7 +7,7 @@ use pkg.latex
 use pkg.mermaid
 use pkg.style.{BOLD, Color, ITALIC, Line, Span, Style, UNDERLINED}
 use pkg.theme.MarkdownTheme
-use pkg.width.{display_width, expand_tabs}
+use pkg.width.{display_width, expand_tabs, truncate_display_width}
 use std.text.StringBuilder
 use self.inline.{HtmlKind, HtmlTag, InlineState, dec, inc, inline_code_span, inline_text_style, mark_span, normalize_html_tag, push_marker_spans}
 use self.prep.{TocEntry, extract_frontmatter, is_vertical, normalize_code_fences, normalize_toc, split_inclusive}
@@ -822,3 +822,20 @@ pub fn render(src: string, opts: Options) -> Rendered:
         .None => pass
     r.run(normalize_code_fences(body))
     Rendered { lines: r.doc.lines, toc: normalize_toc(r.doc.toc) }
+
+## The outline as lines, shaped like Leaf's sidebar: numbered root headings
+## and bulleted sub-headings; deeper levels are left out.
+pub fn toc_lines(toc: &List[TocEntry], theme: &MarkdownTheme, width: usize) -> List[Line]:
+    let mut out: List[Line] = [Line::of([Span::styled("TABLE OF CONTENTS", Style::fg(theme.heading_1).add_mod(BOLD()))])]
+    let .Some((root, sub)) = toc_levels(toc) else: return out
+    let index = 0
+    for entry in toc:
+        if entry.level == root:
+            index += 1
+            number := if index < 10: "0$index" else: "$index"
+            avail := if width > 3: width - 3 else: 1
+            out.push(Line::of([Span::styled(number, Style::fg(theme.ordered_list).add_mod(BOLD())), Span::raw(" "), Span::styled(truncate_display_width(entry.title, avail), Style::fg(theme.text).add_mod(BOLD()))]))
+        else if sub == .Some(entry.level):
+            avail := if width > 5: width - 5 else: 1
+            out.push(Line::of([Span::raw("   "), Span::styled("•", Style::fg(theme.list_level_2)), Span::raw(" "), Span::styled(truncate_display_width(entry.title, avail), Style::fg(theme.text))]))
+    out
