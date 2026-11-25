@@ -9,3 +9,4 @@ Random = true
 
 [dev-capabilities]
 Process = true
+FsRead = true           # tasks/cmarkdump.hd reads Markdown files

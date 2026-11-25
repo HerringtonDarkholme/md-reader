@@ -1,0 +1,127 @@
+## A canonical one-line-per-event dump of a parse, in the same format as
+## tools/cmarkdump (pulldown-cmark), for differential testing.
+
+use std.text.StringBuilder
+use super.{Alignment, BlockQuoteKind, Event, LinkType, Spanned, Tag, TagEnd, parse}
+
+fn esc(s: string) -> string:
+    if !s.contains("\\") && !s.contains("\n") && !s.contains("\t") && !s.contains("\r"):
+        return s
+    out := StringBuilder::new()
+    for c in s.chars():
+        match c:
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\t' => out.push("\\t")
+            '\r' => out.push("\\r")
+            _ => out.push_char(c)
+    out.build()
+
+fn link_type(t: LinkType) -> string:
+    match t:
+        .Inline => "Inline"
+        .Reference => "Reference"
+        .ReferenceUnknown => "ReferenceUnknown"
+        .Collapsed => "Collapsed"
+        .CollapsedUnknown => "CollapsedUnknown"
+        .Shortcut => "Shortcut"
+        .ShortcutUnknown => "ShortcutUnknown"
+        .Autolink => "Autolink"
+        .Email => "Email"
+        .WikiLink => "WikiLink"
+
+fn bq(kind: BlockQuoteKind?) -> string:
+    match kind:
+        .None => "-"
+        .Some(.Note) => "Note"
+        .Some(.Tip) => "Tip"
+        .Some(.Important) => "Important"
+        .Some(.Warning) => "Warning"
+        .Some(.Caution) => "Caution"
+
+fn align(a: Alignment) -> string:
+    match a:
+        .None => "N"
+        .Left => "L"
+        .Center => "C"
+        .Right => "R"
+
+fn tag(t: Tag) -> string:
+    match t:
+        .Paragraph => "Paragraph"
+        .Heading(level, id, classes) =>
+            idtext := match id:
+                .Some(v) => esc(v)
+                .None => "-"
+            "Heading($level|$idtext|${classes.map(fn(c): esc(*c)).join(",")})"
+        .BlockQuote(kind) => "BlockQuote(${bq(kind)})"
+        .CodeBlock(fenced, info) =>
+            if fenced: "CodeBlock(fenced|${esc(info)})" else: "CodeBlock(indented)"
+        .HtmlBlock => "HtmlBlock"
+        .List(start) =>
+            match start:
+                .Some(n) => "List($n)"
+                .None => "List(-)"
+        .Item => "Item"
+        .FootnoteDefinition(label) => "FootnoteDefinition(${esc(label)})"
+        .DefinitionList => "DefinitionList"
+        .DefinitionListTitle => "DefinitionListTitle"
+        .DefinitionListDefinition => "DefinitionListDefinition"
+        .Table(aligns) =>
+            "Table(${aligns.map(fn(a): align(*a)).join("")})"
+        .TableHead => "TableHead"
+        .TableRow => "TableRow"
+        .TableCell => "TableCell"
+        .Emphasis => "Emphasis"
+        .Strong => "Strong"
+        .Strikethrough => "Strikethrough"
+        .Link(lt, dest, title, id) => "Link(${link_type(lt)}|${esc(dest)}|${esc(title)}|${esc(id)})"
+        .Image(lt, dest, title, id) =>
+            "Image(${link_type(lt)}|${esc(dest)}|${esc(title)}|${esc(id)})"
+
+fn tag_end(t: TagEnd) -> string:
+    match t:
+        .Paragraph => "Paragraph"
+        .Heading(level) => "Heading($level)"
+        .BlockQuote(kind) => "BlockQuote(${bq(kind)})"
+        .CodeBlock => "CodeBlock"
+        .HtmlBlock => "HtmlBlock"
+        .List(ordered) => "List($ordered)"
+        .Item => "Item"
+        .FootnoteDefinition => "FootnoteDefinition"
+        .DefinitionList => "DefinitionList"
+        .DefinitionListTitle => "DefinitionListTitle"
+        .DefinitionListDefinition => "DefinitionListDefinition"
+        .Table => "Table"
+        .TableHead => "TableHead"
+        .TableRow => "TableRow"
+        .TableCell => "TableCell"
+        .Emphasis => "Emphasis"
+        .Strong => "Strong"
+        .Strikethrough => "Strikethrough"
+        .Link => "Link"
+        .Image => "Image"
+
+## One event in the oracle's format, without its range.
+pub fn event_text(event: Event) -> string:
+    match event:
+        .Start(t) => "Start(${tag(t)})"
+        .End(t) => "End(${tag_end(t)})"
+        .Text(t) => "Text(${esc(t)})"
+        .Code(t) => "Code(${esc(t)})"
+        .InlineMath(t) => "InlineMath(${esc(t)})"
+        .DisplayMath(t) => "DisplayMath(${esc(t)})"
+        .Html(t) => "Html(${esc(t)})"
+        .InlineHtml(t) => "InlineHtml(${esc(t)})"
+        .FootnoteReference(t) => "FootnoteReference(${esc(t)})"
+        .SoftBreak => "SoftBreak"
+        .HardBreak => "HardBreak"
+        .Rule => "Rule"
+        .TaskListMarker(checked) => "TaskListMarker($checked)"
+
+## The whole parse of `src`, one `START..END<TAB>EVENT` line per event.
+pub fn dump(src: string) -> string:
+    out := StringBuilder::new()
+    for spanned in parse(src):
+        out.push("${spanned.start}..${spanned.end}\t${event_text(spanned.event)}\n")
+    out.build()
