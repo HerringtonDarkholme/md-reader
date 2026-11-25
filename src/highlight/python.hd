@@ -1,4 +1,518 @@
-use super.common.{LexState, Tok, tok}
+## Python, after Sublime's Python syntax as syntect ships it.
+
+use super.common.{
+    Cur,
+    LexState,
+    Tok,
+    in_list,
+    is_digit,
+    is_ident,
+    is_ident_start,
+    is_space,
+    tok,
+    under,
+}
+
+BUILTINS := [
+    "abs",
+    "all",
+    "any",
+    "ascii",
+    "bin",
+    "callable",
+    "chr",
+    "compile",
+    "delattr",
+    "dir",
+    "divmod",
+    "enumerate",
+    "eval",
+    "exec",
+    "filter",
+    "format",
+    "getattr",
+    "globals",
+    "hasattr",
+    "hash",
+    "help",
+    "hex",
+    "id",
+    "input",
+    "isinstance",
+    "issubclass",
+    "iter",
+    "len",
+    "locals",
+    "map",
+    "max",
+    "min",
+    "next",
+    "oct",
+    "open",
+    "ord",
+    "pow",
+    "print",
+    "range",
+    "repr",
+    "reversed",
+    "round",
+    "setattr",
+    "sorted",
+    "sum",
+    "super",
+    "vars",
+    "zip",
+    "__import__",
+]
+TYPES := [
+    "bool",
+    "bytearray",
+    "bytes",
+    "classmethod",
+    "complex",
+    "dict",
+    "float",
+    "frozenset",
+    "int",
+    "list",
+    "memoryview",
+    "object",
+    "property",
+    "set",
+    "slice",
+    "staticmethod",
+    "str",
+    "tuple",
+    "type",
+]
+CONSTANTS := ["None", "True", "False", "Ellipsis", "NotImplemented", "__debug__"]
+EXCEPTIONS := [
+    "Exception",
+    "BaseException",
+    "ValueError",
+    "TypeError",
+    "KeyError",
+    "IndexError",
+    "RuntimeError",
+    "AttributeError",
+    "ImportError",
+    "OSError",
+    "IOError",
+    "StopIteration",
+    "NotImplementedError",
+    "ZeroDivisionError",
+    "FileNotFoundError",
+    "AssertionError",
+    "KeyboardInterrupt",
+]
+
+fn keyword_scope(word: string) -> string?:
+    match word:
+        "def" => .Some("storage.type.function.python")
+        "class" => .Some("storage.type.class.python")
+        "lambda" => .Some("storage.type.function.inline.python")
+        "return" => .Some("keyword.control.flow.return.python")
+        "for" => .Some("keyword.control.flow.for.python")
+        "while" => .Some("keyword.control.flow.while.python")
+        "if" => .Some("keyword.control.flow.conditional.python")
+        "elif" => .Some("keyword.control.flow.conditional.python")
+        "else" => .Some("keyword.control.flow.conditional.python")
+        "try" => .Some("keyword.control.flow.try.python")
+        "except" => .Some("keyword.control.flow.except.python")
+        "finally" => .Some("keyword.control.flow.finally.python")
+        "raise" => .Some("keyword.control.flow.raise.python")
+        "with" => .Some("keyword.control.flow.with.python")
+        "break" => .Some("keyword.control.flow.break.python")
+        "continue" => .Some("keyword.control.flow.continue.python")
+        "pass" => .Some("keyword.control.flow.pass.python")
+        "yield" => .Some("keyword.control.flow.yield.python")
+        "await" => .Some("keyword.control.flow.await.python")
+        "async" => .Some("storage.modifier.async.python")
+        "import" => .Some("keyword.control.import.python")
+        "from" => .Some("keyword.control.import.from.python")
+        "global" => .Some("storage.modifier.global.python")
+        "nonlocal" => .Some("storage.modifier.nonlocal.python")
+        "assert" => .Some("keyword.other.assert.python")
+        "del" => .Some("keyword.other.del.python")
+        "not" => .Some("keyword.operator.logical.python")
+        "and" => .Some("keyword.operator.logical.python")
+        "or" => .Some("keyword.operator.logical.python")
+        "is" => .Some("keyword.operator.logical.python")
+        "in" => .Some("keyword.operator.logical.python")
+        "as" => .Some("keyword.control.flow.with.as.python")
+        "_" => .Some("variable.language.python")
+        "self" => .Some("variable.language.python")
+        "cls" => .Some("variable.language.python")
+        _ =>
+            if in_list(word, &CONSTANTS):
+                return .Some("constant.language.python")
+            .None
+
+fn operator_scope(op: string) -> string:
+    match op:
+        "=" => "keyword.operator.assignment.python"
+        "->" => "punctuation.separator.annotation.return.python"
+        "+=" => "keyword.operator.assignment.augmented.python"
+        "-=" => "keyword.operator.assignment.augmented.python"
+        "*=" => "keyword.operator.assignment.augmented.python"
+        "/=" => "keyword.operator.assignment.augmented.python"
+        "==" => "keyword.operator.comparison.python"
+        "!=" => "keyword.operator.comparison.python"
+        "<" => "keyword.operator.comparison.python"
+        ">" => "keyword.operator.comparison.python"
+        "<=" => "keyword.operator.comparison.python"
+        ">=" => "keyword.operator.comparison.python"
+        "&" => "keyword.operator.bitwise.python"
+        "|" => "keyword.operator.bitwise.python"
+        "^" => "keyword.operator.bitwise.python"
+        "~" => "keyword.operator.bitwise.python"
+        "<<" => "keyword.operator.bitwise.python"
+        ">>" => "keyword.operator.bitwise.python"
+        "@" => "keyword.operator.matrix.python"
+        _ => "keyword.operator.arithmetic.python"
+
+## A string body (after its opening quotes); true when closed on this line.
+fn string_body(
+    cur: &mut Cur,
+    quote: string,
+    scope: string,
+    fstring: bool,
+    raw: bool,
+    out: &mut List[Tok],
+) -> bool:
+    let start = cur.pos
+    while !cur.done():
+        if cur.starts(quote):
+            tok(out, cur.text(start, cur.pos), [scope])
+            tok(out, cur.take(quote.len()), [scope, "punctuation.definition.string.end.python"])
+            return true
+        c := cur.peek()
+        if c == '\\' && !raw && cur.pos + 1 < cur.chars.len():
+            tok(out, cur.text(start, cur.pos), [scope])
+            tok(out, cur.take(2), [scope, "constant.character.escape.python"])
+            start = cur.pos
+            continue
+        if fstring && c == '{':
+            if cur.peek(1) == '{':
+                cur.pos += 2
+                continue
+            tok(out, cur.text(start, cur.pos), [scope])
+            tok(
+                out,
+                cur.take(1),
+                ["meta.interpolation.python", "punctuation.section.interpolation.begin.python"],
+            )
+            e := cur.pos
+            while !cur.done() && cur.peek() != '}':
+                cur.pos += 1
+            tok(out, cur.text(e, cur.pos), ["meta.interpolation.python"])
+            tok(
+                out,
+                cur.take(1),
+                ["meta.interpolation.python", "punctuation.section.interpolation.end.python"],
+            )
+            start = cur.pos
+            continue
+        cur.pos += 1
+    tok(out, cur.text(start, cur.pos), [scope])
+    false
 
 pub fn lex_python(st: &mut LexState, line: string, out: &mut List[Tok]) -> void:
-    tok(out, line, [])
+    let mut cur = Cur::new(line)
+    # an open triple-quoted string or docstring
+    if st.mode == "doc" || st.mode == "string":
+        if st.mode == "doc":
+            start := cur.pos
+            while !cur.done() && !cur.starts(st.arg):
+                cur.pos += 1
+            tok(out, cur.text(start, cur.pos), ["comment.block.documentation.python"])
+            if cur.done():
+                return
+            tok(
+                out,
+                cur.take(3),
+                ["comment.block.documentation.python", "punctuation.definition.comment.end.python"],
+            )
+        else:
+            if !string_body(
+                &mut cur,
+                st.arg,
+                "string.quoted.double.block.python",
+                false,
+                false,
+                out,
+            ):
+                return
+        st.mode = ""
+    let prev = ""
+    let pending = "" # "def" or "class": the name comes next
+    let in_params = false
+    let depth = 0
+    let expect_param = true
+    let class_header = false
+    let in_for = false
+    let at_statement_start = true
+    while !cur.done():
+        c := cur.peek()
+        let ctx: List[string] = if class_header: ["meta.class.python"] else: []
+        if is_space(c):
+            tok(out, cur.spaces(), ctx)
+            continue
+        if c == '#':
+            tok(
+                out,
+                cur.take(1),
+                ["comment.line.number-sign.python", "punctuation.definition.comment.python"],
+            )
+            tok(out, cur.take_rest(), ["comment.line.number-sign.python"])
+            break
+        # string prefixes
+        let prefix_len = 0
+        while prefix_len < 2 && "rRbBfFuU".contains(cur.peek(prefix_len).to_string()):
+            prefix_len += 1
+        q := cur.peek(prefix_len)
+        if (q == '"' || q == '\'') && (prefix_len == 0 || !is_ident(cur.at(cur.pos - 1))):
+            prefix := cur.text(cur.pos, cur.pos + prefix_len)
+            fstring := prefix.lower().contains("f")
+            raw := prefix.lower().contains("r")
+            cur.pos += prefix_len
+            triple := cur.starts(q.to_string().repeat(3))
+            quote := if triple: q.to_string().repeat(3) else: q.to_string()
+            if triple && at_statement_start && prefix_len == 0:
+                tok(
+                    out,
+                    cur.take(3),
+                    [
+                        "comment.block.documentation.python",
+                        "punctuation.definition.comment.begin.python",
+                    ],
+                )
+                start := cur.pos
+                while !cur.done() && !cur.starts(quote):
+                    cur.pos += 1
+                tok(out, cur.text(start, cur.pos), ["comment.block.documentation.python"])
+                if cur.done():
+                    st.mode = "doc"
+                    st.arg = quote
+                    return
+                tok(
+                    out,
+                    cur.take(3),
+                    [
+                        "comment.block.documentation.python",
+                        "punctuation.definition.comment.end.python",
+                    ],
+                )
+                at_statement_start = false
+                continue
+            tok(out, prefix, ["storage.type.string.python"])
+            scope := if q == '"':
+                (if triple: "string.quoted.double.block.python" else: "string.quoted.double.python")
+            else:
+                (if triple: "string.quoted.single.block.python" else: "string.quoted.single.python")
+            tok(out, cur.take(quote.len()), [scope, "punctuation.definition.string.begin.python"])
+            if !string_body(&mut cur, quote, scope, fstring, raw, out):
+                if triple:
+                    st.mode = "string"
+                    st.arg = quote
+                    return
+            prev = "\"str"
+            at_statement_start = false
+            continue
+        at_statement_start = false
+        if is_digit(c) || (c == '.' && is_digit(cur.peek(1))):
+            start := cur.pos
+            while is_digit(cur.peek()) || cur.peek() == '_':
+                cur.pos += 1
+            if cur.peek() == '.' && is_digit(cur.peek(1)):
+                tok(out, cur.text(start, cur.pos), ["constant.numeric.float.python"])
+                tok(
+                    out,
+                    cur.take(1),
+                    ["constant.numeric.float.python", "punctuation.separator.decimal.python"],
+                )
+                s2 := cur.pos
+                while is_digit(cur.peek()):
+                    cur.pos += 1
+                tok(out, cur.text(s2, cur.pos), ["constant.numeric.float.python"])
+            else:
+                while is_ident(cur.peek()):
+                    cur.pos += 1
+                tok(out, cur.text(start, cur.pos), ["constant.numeric.integer.decimal.python"])
+            prev = "0"
+            continue
+        if is_ident_start(c):
+            word := cur.ident()
+            after := cur.next_nonspace(cur.pos)
+            if word == "class" && prev == "":
+                class_header = true
+            let ctx: List[string] = if class_header: ["meta.class.python"] else: []
+            let scope = keyword_scope(word)
+            if prev == "." && scope.is_some() && word != "self":
+                scope = .None
+            if in_params && expect_param && (word == "self" || word == "cls"):
+                scope = .None
+            if word == "for":
+                in_for = true
+            if word == "in" && in_for:
+                scope = .Some("keyword.control.flow.for.in.python")
+                in_for = false
+            if scope.is_none():
+                if pending == "def":
+                    scope = .Some(
+                        if word.starts_with("__") && word.ends_with("__"):
+                            "support.function.magic.python"
+                        else:
+                            "entity.name.function.python"
+                    )
+                else if pending == "class":
+                    scope = .Some("entity.name.class.python")
+                else if class_header && depth > 0:
+                    scope = .Some("entity.other.inherited-class.python")
+                else if in_params && expect_param:
+                    scope = .Some("variable.parameter.python")
+                else if prev == "@":
+                    scope = .Some("variable.annotation.python")
+                else if after == '(' && prev != "." && in_list(word, &BUILTINS):
+                    scope = .Some("support.function.builtin.python")
+                else if after == '(' && prev == ".":
+                    scope = .Some(
+                        if word.starts_with("__") && word.ends_with("__"):
+                            "support.function.magic.python"
+                        else:
+                            "variable.function.python"
+                    )
+                else if prev != "." && in_list(word, &TYPES):
+                    scope = .Some("support.type.python")
+                else if prev != "." && in_list(word, &EXCEPTIONS):
+                    scope = .Some("support.type.exception.python")
+            match scope:
+                .Some("support.function.magic.python") if pending == "def" =>
+                    tok(
+                        out,
+                        word,
+                        under(
+                            &ctx,
+                            ["entity.name.function.python", "support.function.magic.python"],
+                        ),
+                    )
+                .Some(s) => tok(out, word, under(&ctx, [s]))
+                .None => tok(out, word, ctx)
+            was_def := pending == "def"
+            if pending != "":
+                pending = ""
+            if in_params:
+                expect_param = false
+            if word == "def" || word == "lambda":
+                pending = if word == "def": "def" else: ""
+                if word == "lambda":
+                    in_params = true
+                    expect_param = true
+            if word == "class":
+                pending = "class"
+            prev = if was_def: "def_name" else: word
+            continue
+        if c == '(' || c == '[' || c == '{':
+            depth += 1
+            if prev == "def_name" && c == '(':
+                in_params = true
+                expect_param = true
+            scope := if class_header && c == '(':
+                "punctuation.section.inheritance.begin.python"
+            else if prev == "def_name":
+                "punctuation.section.parameters.begin.python"
+            else if c == '(':
+                "punctuation.section.arguments.begin.python"
+            else if c == '[':
+                "punctuation.section.brackets.begin.python"
+            else:
+                "punctuation.section.dictionary-or-set.begin.python"
+            tok(out, cur.take(1), under(&ctx, [scope]))
+            prev = c.to_string()
+            continue
+        if c == ')' || c == ']' || c == '}':
+            depth -= 1
+            scope := if class_header && c == ')':
+                "punctuation.section.inheritance.end.python"
+            else if c == ')':
+                "punctuation.section.arguments.end.python"
+            else if c == ']':
+                "punctuation.section.brackets.end.python"
+            else:
+                "punctuation.section.dictionary-or-set.end.python"
+            tok(out, cur.take(1), under(&ctx, [scope]))
+            if in_params && depth == 0:
+                in_params = false
+            prev = c.to_string()
+            continue
+        if (
+            c == ':'
+            && depth == 0
+            && cur.next_nonspace(cur.pos + 1) != '\u{0}'
+            && cur.next_nonspace(cur.pos + 1) != '#'
+            && !(prev == "lambda" || in_params)
+        ):
+            tok(out, cur.take(1), ["punctuation.separator.annotation.variable.python"])
+            prev = ":"
+            continue
+        if c == ':' && depth == 0:
+            scope := if class_header:
+                "punctuation.section.class.begin.python"
+            else:
+                "punctuation.section.block.python"
+            tok(out, cur.take(1), under(&ctx, [scope]))
+            class_header = false
+            in_params = false
+            at_statement_start = true
+            prev = ":"
+            continue
+        if c == ',':
+            tok(out, cur.take(1), ["punctuation.separator.python"])
+            if in_params && depth <= 1:
+                expect_param = true
+            prev = ","
+            continue
+        if c == ':':
+            tok(out, cur.take(1), ["punctuation.separator.python"])
+            prev = ":"
+            continue
+        if c == '.':
+            tok(out, cur.take(1), ["punctuation.accessor.dot.python"])
+            prev = "."
+            continue
+        if c == '@' && prev == "":
+            tok(
+                out,
+                cur.take(1),
+                ["meta.annotation.python", "punctuation.definition.annotation.python"],
+            )
+            prev = "@"
+            continue
+        if "=+-*/%<>!&|^~@".contains(c.to_string()):
+            let op = cur.take(1)
+            for two in [
+                "==",
+                "!=",
+                "<=",
+                ">=",
+                "->",
+                "+=",
+                "-=",
+                "*=",
+                "/=",
+                "**",
+                "//",
+                "<<",
+                ">>",
+            ]:
+                if (op + cur.peek().to_string()) == two:
+                    op = op + cur.take(1)
+                    break
+            tok(out, op, under(&ctx, [operator_scope(op)]))
+            if in_params && op == "=":
+                expect_param = false
+            prev = op
+            continue
+        tok(out, cur.take(1), ctx)
+        prev = c.to_string()
+    _ := st

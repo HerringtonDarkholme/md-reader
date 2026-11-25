@@ -67,17 +67,39 @@ RUST_OTHER := ["use", "crate", "super", "where", "mod", "macro_rules"]
 RUST_SUPPORT_TYPES := ["Some", "None", "Ok", "Err"]
 
 JS_STORAGE := ["const", "let", "var", "async", "get", "set", "static"]
-JS_CONTROL_FLOW := [
-    "return",
-    "throw",
-    "await",
-    "yield",
-    "break",
-    "continue",
-    "try",
-    "catch",
-    "finally",
+# Node's core modules, which syntect's JavaScript syntax marks wherever they
+# appear as a plain name.
+NODE_MODULES := [
+    "assert",
+    "buffer",
+    "child_process",
+    "cluster",
+    "crypto",
+    "dgram",
+    "dns",
+    "domain",
+    "events",
+    "fs",
+    "http",
+    "https",
+    "net",
+    "os",
+    "path",
+    "punycode",
+    "querystring",
+    "readline",
+    "repl",
+    "stream",
+    "string_decoder",
+    "tls",
+    "tty",
+    "url",
+    "util",
+    "vm",
+    "zlib",
 ]
+
+JS_CONTROL_FLOW := ["return", "throw", "yield", "break", "continue", "try", "catch", "finally"]
 JS_CONTROL_LOOP := ["for", "while", "do", "of"]
 JS_CONTROL_COND := ["if", "else", "switch", "case", "default"]
 JS_IMPORT := ["import", "export", "from", "as"]
@@ -317,6 +339,8 @@ struct Line:
     expect_param: bool = true # the next identifier in the parameters is a name
     macro_string: bool = false # the string is a format macro's template
     in_struct: bool = false # directly inside a struct body
+    generics: i32 = 0 # open Rust `<` generic brackets
+    prefix: List[string] = [] # scopes over the rest of this line
 
 fn ctx_of(st: &LexState) -> List[string]:
     st.context
@@ -771,8 +795,10 @@ fn ident_scope(word: string, lang: string, cur: &Cur, line: &Line) -> string?:
                 return .Some("variable.other.member.rust")
             if line.pending == "struct" || line.pending == "enum" || line.pending == "trait":
                 return .Some("entity.name.struct.rust")
-            if line.pending == "impl":
+            if line.pending == "impl" && line.generics == 0:
                 return .Some("entity.name.impl.rust")
+            if line.generics > 0 && line.pending != "":
+                return .None
             if line.in_params && cur.peek() == ':' && cur.peek(1) != ':':
                 return .Some("variable.parameter.rust")
             if member && call:
@@ -793,6 +819,16 @@ fn ident_scope(word: string, lang: string, cur: &Cur, line: &Line) -> string?:
                 return .Some("entity.other.inherited-class.js")
             if line.in_params && line.expect_param:
                 return .Some("variable.parameter.function.js")
+            if (
+                in_list(word, &NODE_MODULES)
+                && line.prev != "."
+                && line.prev != "const"
+                && line.prev != "let"
+                && line.prev != "var"
+                && after != ':'
+                && after != '='
+            ):
+                return .Some("support.module.node.js")
             if word == "console" && cur.peek() == '.':
                 return .Some("support.type.object.console.js")
             if member && line.prev2 == "console":
@@ -1037,24 +1073,31 @@ fn preprocessor(cur: &mut Cur, lang: string, out: &mut List[Tok], line: &mut Lin
     full := cur.text(start, cur.pos)
     match directive:
         "include" =>
-            tok(out, full, [sc("keyword.control.import.include", lang)])
-            tok(out, cur.spaces(), [])
+            pre := sc("meta.preprocessor.include", lang)
+            tok(out, full, [pre, sc("keyword.control.import.include", lang)])
+            tok(out, cur.spaces(), [pre])
             if cur.peek() == '<' || cur.peek() == '"':
                 close := if cur.peek() == '<': ">" else: "\""
                 kind := if close == ">":
                     sc("string.quoted.other.lt-gt.include", lang)
                 else:
                     sc("string.quoted.double.include", lang)
-                tok(out, cur.take(1), [kind, sc("punctuation.definition.string.begin", lang)])
+                tok(out, cur.take(1), [pre, kind, sc("punctuation.definition.string.begin", lang)])
                 s := cur.pos
                 while !cur.done() && !cur.starts(close):
                     cur.pos += 1
-                tok(out, cur.text(s, cur.pos), [kind])
-                tok(out, cur.take(1), [kind, sc("punctuation.definition.string.end", lang)])
+                tok(out, cur.text(s, cur.pos), [pre, kind])
+                tok(out, cur.take(1), [pre, kind, sc("punctuation.definition.string.end", lang)])
+            line.prefix = [pre]
         "define" =>
-            tok(out, full, [sc("keyword.control.import.define", lang)])
+            pre := sc("meta.preprocessor.macro", lang)
+            tok(out, full, [pre, sc("keyword.control.import.define", lang)])
             line.pending = "#define"
-        _ => tok(out, full, [sc("keyword.control.import", lang)])
+            line.prefix = [pre]
+        _ =>
+            pre := sc("meta.preprocessor", lang)
+            tok(out, full, [pre, sc("keyword.control.import", lang)])
+            line.prefix = [pre]
 
 pub fn lex_clike(lang: string, st: &mut LexState, text: string, out: &mut List[Tok]) -> void:
     let mut cur = Cur::new(text)
@@ -1082,10 +1125,18 @@ pub fn lex_clike(lang: string, st: &mut LexState, text: string, out: &mut List[T
     line.pending = if st.flag: "params" else: ""
     line.in_params = st.flag
     line.param_depth = if st.flag: 1 else: 0
+    if lang == "js":
+        first := cur.peek_ident_after_spaces()
+        if first == "import":
+            line.prefix = ["meta.import.js"]
+        else if first == "export":
+            push_context(st, "meta.export.js")
     if has_class_context(lang) && class_ahead(&cur, lang):
         push_class(st, lang)
     while !cur.done():
-        ctx := st.context
+        if lang == "js" && cur.peek() == ';':
+            line.prefix = []
+        ctx := under(&st.context, line.prefix)
         c := cur.peek()
         if is_space(c):
             tok(out, cur.spaces(), ctx)
@@ -1217,6 +1268,8 @@ pub fn lex_clike(lang: string, st: &mut LexState, text: string, out: &mut List[T
             line.in_struct = in_struct_body(st)
             let scope = keyword_scope(word, lang)
             # words that are only keywords in some positions
+            if lang == "rust" && word == "self" && line.in_params && line.param_depth == 1:
+                scope = .Some("variable.parameter.rust")
             if lang == "c++" && word == "default" && line.prev != "=":
                 scope = .Some("keyword.control.c++")
             if (
@@ -1279,19 +1332,22 @@ pub fn lex_clike(lang: string, st: &mut LexState, text: string, out: &mut List[T
                 .None => tok(out, word, ctx)
             # declarations whose name comes next
             if (
-                line.pending == "fn"
-                || line.pending == "function"
-                || line.pending == "func"
-                || line.pending == "class"
-                || line.pending == "struct"
-                || line.pending == "enum"
-                || line.pending == "trait"
-                || line.pending == "impl"
-                || line.pending == "namespace"
-                || line.pending == "#define"
-                || line.pending == "type"
-                || line.pending == "extends"
-                || line.pending == "fnvar"
+                line.generics == 0
+                && (
+                    line.pending == "fn"
+                    || line.pending == "function"
+                    || line.pending == "func"
+                    || line.pending == "class"
+                    || line.pending == "struct"
+                    || line.pending == "enum"
+                    || line.pending == "trait"
+                    || line.pending == "impl"
+                    || line.pending == "namespace"
+                    || line.pending == "#define"
+                    || line.pending == "type"
+                    || line.pending == "extends"
+                    || line.pending == "fnvar"
+                )
             ):
                 if line.pending == "class" && lang == "c++":
                     st.arg = word
@@ -1325,10 +1381,7 @@ pub fn lex_clike(lang: string, st: &mut LexState, text: string, out: &mut List[T
                 "trait" =>
                     line.pending = if lang == "rust": "trait" else: line.pending
                 "impl" =>
-                    line.pending = if lang == "rust" && cur.next_nonspace(cur.pos) != '<':
-                        "impl"
-                    else:
-                        line.pending
+                    line.pending = if lang == "rust": "impl" else: line.pending
                 "namespace" => line.pending = "namespace"
                 "type" =>
                     line.pending = if lang == "go": "type" else: line.pending
@@ -1388,7 +1441,10 @@ pub fn lex_clike(lang: string, st: &mut LexState, text: string, out: &mut List[T
                 c == ';'
                 && !st.depths.is_empty()
                 && st.depths[st.depths.len() - 1] == -1
-                && st.context[st.context.len() - 1].starts_with("meta.struct")
+                && (
+                    st.context[st.context.len() - 1].starts_with("meta.struct")
+                    || st.context[st.context.len() - 1] == "meta.export.js"
+                )
             ):
                 _ := st.depths.pop()
                 _ := st.context.pop()
@@ -1437,6 +1493,24 @@ pub fn lex_clike(lang: string, st: &mut LexState, text: string, out: &mut List[T
             tok(out, cur.take(2), under(&ctx, [sc("punctuation.accessor", lang)]))
             line.prev2 = line.prev
             line.prev = "::"
+            continue
+        if (
+            lang == "rust"
+            && c == '<'
+            && cur.peek(1) != '='
+            && cur.peek(1) != '<'
+            && (is_ident(cur.at(cur.pos - 1)) || line.prev == "::" || line.prev == "impl")
+        ):
+            tok(out, cur.take(1), under(&ctx, ["punctuation.definition.generic.begin.rust"]))
+            line.generics += 1
+            line.prev2 = line.prev
+            line.prev = "<"
+            continue
+        if lang == "rust" && c == '>' && line.generics > 0 && cur.peek(1) != '=':
+            tok(out, cur.take(1), under(&ctx, ["punctuation.definition.generic.end.rust"]))
+            line.generics -= 1
+            line.prev2 = line.prev
+            line.prev = ">"
             continue
         if is_op_char(c) || c == ':':
             op := take_operator(&mut cur, lang)

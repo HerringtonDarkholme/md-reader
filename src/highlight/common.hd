@@ -85,6 +85,16 @@ impl Cur:
             i += 1
         self.text(self.pos, i)
 
+    ## The identifier after any spaces at the cursor, without moving.
+    pub fn peek_ident_after_spaces(&self) -> string:
+        let i = self.pos
+        while i < self.chars.len() && is_space(self.chars[i]):
+            i += 1
+        let j = i
+        while j < self.chars.len() && is_ident(self.chars[j]):
+            j += 1
+        self.text(i, j)
+
     ## The first non-space character at or after the cursor.
     pub fn next_nonspace(&self, from: usize) -> char:
         let i = from

@@ -92,8 +92,8 @@ def main():
             if have != want and shown < show:
                 shown += 1
                 print(f'--- {key}')
-                print('  want', [(st[0], t) for st, t in want])
-                print('  have', [(st[0], t) for st, t in have])
+                print('  want', [(st[0] + (':' + st[1] if st[1] != '0' else ''), t) for st, t in want])
+                print('  have', [(st[0] + (':' + st[1] if st[1] != '0' else ''), t) for st, t in have])
         print(f'== theme {THEMES[ti]}')
         for lang, (n, ok, chars, cok) in sorted(stats.items()):
             print(f'  {lang:9} lines {ok:4}/{n:<4} {100 * ok / n:5.1f}%   chars {100 * cok / max(chars, 1):5.1f}%')
