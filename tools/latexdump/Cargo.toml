@@ -1,0 +1,12 @@
+[package]
+name = "latexdump"
+version = "0.1.0"
+edition = "2021"
+
+# Oracle for src/latex: Leaf 1.28.3's markdown/latex.rs with unicodeit 0.2.1.
+# usage: cargo run --offline -q -- inputs.bin > outputs.bin
+[dependencies]
+unicodeit = "=0.2.1"
+unicode-width = "0.2"
+
+[workspace]
