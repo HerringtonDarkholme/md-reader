@@ -1,0 +1,10 @@
+use super.common.{LexState, Tok, tok}
+
+pub fn lex_diff(st: &mut LexState, line: string, out: &mut List[Tok]) -> void:
+    tok(out, line, [])
+
+pub fn lex_sql(st: &mut LexState, line: string, out: &mut List[Tok]) -> void:
+    tok(out, line, [])
+
+pub fn lex_markdown(st: &mut LexState, line: string, out: &mut List[Tok]) -> void:
+    tok(out, line, [])

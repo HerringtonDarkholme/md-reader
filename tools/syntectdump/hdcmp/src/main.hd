@@ -1,0 +1,58 @@
+# Prints src/highlight's output for every block in a directory, in the same
+# format as `syntectdump regions`, so compare.py can diff the two.
+#   hd run -- THEME BLOCKS_DIR
+
+use pkg.highlight.highlight
+use pkg.style.{BOLD, Color, ITALIC, UNDERLINED}
+use std.cli.{Args, args}
+use std.console.eprintln
+use std.fs.{FsRead, list_dir, read_text}
+use std.path.Path
+use std.text.StringBuilder
+
+fn hex2(n: u8) -> string:
+    digits := "0123456789abcdef"
+    hi := usize(n / 16)
+    lo := usize(n % 16)
+    digits.slice(hi, hi + 1) + digits.slice(lo, lo + 1)
+
+fn escape(text: string) -> string:
+    text.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
+
+pub fn main!() -> void $ Console + Args + FsRead:
+    argv := args()
+    theme := argv.get(0).unwrap_or("base16-ocean.dark")
+    dir := argv.get(1).unwrap_or("blocks")
+    let mut names: List[string] = []
+    match list_dir!(Path(dir)):
+        .Ok(entries) =>
+            for entry in entries:
+                names.push(entry.path.file_name().unwrap_or(""))
+        .Err(error) =>
+            eprintln("cannot list $dir: $error")
+            return
+    names.sort()
+    for name in names:
+        let lang = match name.split_once("."):
+            .Some((_, l)) => l
+            .None => ""
+        if lang == "_":
+            lang = ""
+        code := read_text!(Path(dir).join(name)).unwrap_or("")
+        for (n, spans) in highlight(code, lang, theme).iter().enumerate():
+            out := StringBuilder::new()
+            out.push("$name\t$n")
+            for span in spans:
+                let rgb = "000000"
+                match span.style.fg:
+                    .Some(.Rgb(r, g, b)) => rgb = hex2(r) + hex2(g) + hex2(b)
+                    _ => pass
+                let flags = 0
+                if span.style.has(BOLD()):
+                    flags += 1
+                if span.style.has(ITALIC()):
+                    flags += 2
+                if span.style.has(UNDERLINED()):
+                    flags += 4
+                out.push("\t$rgb:$flags:${escape(span.content)}")
+            println(out.build())
