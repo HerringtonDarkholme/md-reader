@@ -1,0 +1,130 @@
+## The data model of a parsed diff (Leaf's `diff/mod.rs`).
+
+pub fn NO_NEWLINE_MARKER() -> string:
+    "\\ No newline at end of file"
+
+pub fn GIT_FILE_HEADER_PREFIXES() -> List[string]:
+    ["diff --git ", "diff --cc ", "diff --combined "]
+
+@derive(Eq, Debug)
+pub enum FileChange:
+    Modified
+    Added
+    Deleted
+    Renamed(from: string, to: string, similarity: u16?)
+    ModeOnly(old_mode: string, new_mode: string)
+    Binary
+    Submodule
+
+@derive(Eq, Debug)
+pub struct HunkHeader:
+    pub old_start: u32
+    pub old_count: u32
+    pub new_start: u32
+    pub new_count: u32
+    pub section: string?
+    pub parent_count: u8
+
+@derive(Eq, Debug)
+pub enum WordDiffKind:
+    Common
+    Add
+    Del
+
+@derive(Eq, Debug)
+pub struct WordDiffSegment:
+    pub kind: WordDiffKind
+    pub text: string
+
+@derive(Eq, Debug)
+pub enum HunkLine:
+    Context(text: string)
+    Add(text: string)
+    Del(text: string)
+    NoNewline
+    Combined(prefix: string, text: string)
+    WordDiff(segments: List[WordDiffSegment])
+
+@derive(Eq, Debug)
+pub struct Hunk:
+    pub header: HunkHeader
+    pub header_raw: string
+    pub lines: List[HunkLine] = []
+
+@derive(Eq, Debug)
+pub struct DiffFile:
+    pub old_path: string
+    pub new_path: string
+    pub change: FileChange = .Modified
+    pub header_lines: List[string] = []
+    pub hunks: List[Hunk] = []
+    ## The nested diff of a submodule (`git diff --submodule=diff`).
+    pub nested_submodule_diff: List[DiffFile] = []
+    pub old_blob_sha: string? = .None
+    pub new_blob_sha: string? = .None
+    pub binary: bool = false
+
+impl DiffFile:
+    pub fn new(old_path: string, new_path: string, header_line: string) -> DiffFile:
+        DiffFile { old_path: old_path, new_path: new_path, header_lines: [header_line] }
+
+    pub fn is_binary(&self) -> bool:
+        match self.change:
+            .Binary => true
+            _ => self.binary
+
+    pub fn is_renamed(&self) -> bool:
+        match self.change:
+            .Renamed(_, _, _) => true
+            _ => false
+
+## Whether each side (old, new) of the file has this line.
+pub fn line_sides(line: &HunkLine) -> (bool, bool):
+    match *line:
+        .Context(_) => (true, true)
+        .Combined(_, _) => (true, true)
+        .Add(_) => (false, true)
+        .Del(_) => (true, false)
+        .NoNewline => (false, false)
+        .WordDiff(segments) => word_diff_sides(&segments)
+
+## (added, deleted) line counts of one line.
+pub fn line_change_counts(line: &HunkLine) -> (usize, usize):
+    match *line:
+        .Add(_) => (1, 0)
+        .Del(_) => (0, 1)
+        .WordDiff(segments) => word_diff_change_counts(&segments)
+        _ => (0, 0)
+
+fn has_kind(segments: &List[WordDiffSegment], kind: WordDiffKind) -> bool:
+    for segment in *segments:
+        if segment.kind == kind:
+            return true
+    false
+
+pub fn word_diff_change_counts(segments: &List[WordDiffSegment]) -> (usize, usize):
+    let added: usize = if has_kind(segments, .Add): 1 else: 0
+    let deleted: usize = if has_kind(segments, .Del): 1 else: 0
+    (added, deleted)
+
+pub fn word_diff_sides(segments: &List[WordDiffSegment]) -> (bool, bool):
+    let (added, deleted) = word_diff_change_counts(segments)
+    let common = false
+    for segment in *segments:
+        if segment.kind == .Common && segment.text.trim() != "":
+            common = true
+    (common || deleted > 0, common || added > 0)
+
+## The text of one side: the common segments plus those of `keep`.
+pub fn word_diff_side_text(segments: &List[WordDiffSegment], keep: WordDiffKind) -> string:
+    let mut parts: List[string] = []
+    for segment in *segments:
+        if segment.kind == .Common || segment.kind == keep:
+            parts.push(segment.text)
+    parts.join("")
+
+## Drop a leading `a/` or `b/`.
+pub fn strip_prefix(path: string) -> string:
+    match path.strip_prefix("a/"):
+        .Some(rest) => rest
+        .None => path.strip_prefix("b/").unwrap_or(path)

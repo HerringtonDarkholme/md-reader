@@ -1,0 +1,14 @@
+pub use self.types.{
+    DiffFile,
+    FileChange,
+    Hunk,
+    HunkHeader,
+    HunkLine,
+    WordDiffKind,
+    WordDiffSegment,
+    line_sides,
+    line_change_counts,
+    strip_prefix,
+    word_diff_side_text,
+}
+pub use self.parser.{parse_unified_diff}
