@@ -125,3 +125,31 @@ pub fn dump(src: string) -> string:
     for spanned in parse(src):
         out.push("${spanned.start}..${spanned.end}\t${event_text(spanned.event)}\n")
     out.build()
+
+# Expected dumps below come from tools/cmarkdump (pulldown-cmark 0.12.2).
+tests:
+    it("parses emphasis with source ranges"):
+        assert_equal(
+            dump("*hello* world"),
+            "0..13\tStart(Paragraph)\n0..7\tStart(Emphasis)\n1..6\tText(hello)\n0..7\tEnd(Emphasis)\n7..13\tText( world)\n0..13\tEnd(Paragraph)\n",
+        )
+
+    it("parses a GFM alert, a table and smart punctuation"):
+        d := dump("> [!TIP]\n> x\n\n| a |\n|:-:|\n| \"b\" |\n")
+        assert(d.contains("Start(BlockQuote(Tip))"))
+        assert(d.contains("Start(Table(C))"))
+        assert(d.contains("Text(“)") && d.contains("Text(”)"))
+
+    it("resolves reference links and footnotes"):
+        d := dump("[x][r] and[^1]\n\n[r]: /u \"T\"\n[^1]: note\n")
+        assert(d.contains("Start(Link(Reference|/u|T|r))"))
+        assert(d.contains("FootnoteReference(1)"))
+        assert(d.contains("Start(FootnoteDefinition(1))"))
+
+    it("parses math and code spans"):
+        d := dump("\$a\$ and `b`\n\n\$\$\nc\n\$\$\n")
+        assert(
+            d.contains("InlineMath(a)")
+            && d.contains("Code(b)")
+            && d.contains("DisplayMath(\\nc\\n)"),
+        )

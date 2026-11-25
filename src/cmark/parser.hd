@@ -3067,7 +3067,9 @@ fn split_ascii_whitespace(s: string) -> List[string]:
     let start = 0
     let in_word = false
     for k in 0..b.len():
-        ws := is_ascii_whitespace(b[k])
+        # Rust's `u8::is_ascii_whitespace`: no vertical tab
+        c := b[k]
+        ws := c == 32 || c == 9 || c == 10 || c == 12 || c == 13
         if ws && in_word:
             out.push(s.slice(start, k))
             in_word = false

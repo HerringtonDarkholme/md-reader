@@ -43,12 +43,15 @@ def split(text, names):
     return result
 
 
-rust = split(run(["tools/cmarkdump/target/debug/cmarkdump", *files]), files)
+rust = split(run(["tools/cmarkdump/target/release/cmarkdump", *files]), files)
 hd = split(run(["hd", "run", "cmarkdump", "--", *files]), files)
 ok = 0
 for f in files:
-    a = rust.get(f, "<missing>").splitlines()
-    b = hd.get(f, "<missing>").splitlines()
+    if f not in rust or f not in hd:
+        print(f"MISSING {f} (rust: {f in rust}, hd: {f in hd})")
+        continue
+    a = rust[f].splitlines()
+    b = hd[f].splitlines()
     if a == b:
         ok += 1
         continue
