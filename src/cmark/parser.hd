@@ -1,0 +1,3096 @@
+## The two-pass parser, ported from pulldown-cmark 0.12.2's tree.rs,
+## firstpass.rs and parse.rs, with Leaf 1.28's options fixed in:
+## tables, old-style footnotes, strikethrough, task lists, smart
+## punctuation, heading attributes, math, GFM alerts, definition lists.
+##
+## Tree indices start at 1; 0 stands for Rust's `None`.
+
+use std.text.StringBuilder
+use super.{Alignment, BlockQuoteKind, Event, LinkType, Spanned, Tag, TagEnd}
+use super.scan.{
+    BqTag,
+    HtmlScanGuard,
+    LineStart,
+    bytes_text,
+    calc_indent,
+    count_alnum,
+    count_byte,
+    count_ws_no_nl,
+    decode_at,
+    decode_before,
+    get_html_end_tag,
+    is_ascii_alpha,
+    is_ascii_alphanumeric,
+    is_ascii_punctuation,
+    is_ascii_whitespace,
+    is_ascii_whitespace_no_nl,
+    is_punctuation,
+    is_unicode_whitespace,
+    rev_count_ascii_ws,
+    rev_count_byte,
+    rev_count_ws_no_nl,
+    scan_atx_heading,
+    scan_autolink,
+    scan_blank_line,
+    scan_blockquote_start,
+    scan_chb,
+    scan_closing_code_fence,
+    scan_code_fence,
+    scan_entity,
+    scan_eol,
+    scan_hrule,
+    scan_inline_html_comment,
+    scan_inline_html_processing,
+    scan_link_dest,
+    scan_listitem,
+    scan_nextline,
+    scan_setext_heading,
+    scan_table_head,
+    starts_html_block_type_6,
+    unescape,
+}
+
+LINK_MAX_NESTED_PARENS := 32
+MATH_BRACE_CONTEXT_MAX_NESTING := 25
+MAX_AUTOCOMPLETED_CELLS := 262144
+SPECIAL := special_bytes()
+
+fn special_bytes() -> List[bool]:
+    let mut t: List[bool] = []
+    for _ in 0..256:
+        t.push(false)
+    # \n \r * _ & \ [ ] < ! ` | ~ $ { } . - " '
+    for c in [10, 13, 42, 95, 38, 92, 91, 93, 60, 33, 96, 124, 126, 36, 123, 125, 46, 45, 34, 39]:
+        t[c] = true
+    t
+
+@derive(Eq, Debug)
+enum Body:
+    MaybeEmphasis(count: usize, can_open: bool, can_close: bool)
+    MaybeMath(can_open: bool, can_close: bool, brace: u8)
+    MaybeSmartQuote(quote: u8, can_open: bool, can_close: bool)
+    MaybeCode(count: usize, backslash: bool)
+    MaybeHtml
+    MaybeLinkOpen
+    MaybeLinkClose(could_be_ref: bool)
+    MaybeImage
+    Emphasis
+    Strong
+    Strikethrough
+    Math(cow: usize, display: bool)
+    Code(cow: usize)
+    Link(link: usize)
+    Image(link: usize)
+    FootnoteReference(cow: usize)
+    TaskListMarker(checked: bool)
+    InlineHtml
+    OwnedInlineHtml(cow: usize)
+    SynthesizeText(cow: usize)
+    SynthesizeChar(text: string)
+    Html
+    Text(backslash_escaped: bool)
+    SoftBreak
+    HardBreak(backslash: bool)
+    Root
+    Paragraph
+    Rule
+    ## `attrs` is an index into `headings` plus one, or 0.
+    Heading(level: usize, attrs: usize)
+    FencedCodeBlock(cow: usize)
+    IndentCodeBlock
+    HtmlBlock
+    BlockQuote(kind: BlockQuoteKind?)
+    List(tight: bool, ch: u8, start: u64)
+    ListItem(indent: usize)
+    FootnoteDefinition(cow: usize)
+    DefinitionList(tight: bool)
+    MaybeDefinitionListTitle
+    DefinitionListTitle
+    DefinitionListDefinition(indent: usize)
+    Table(align: usize)
+    TableHead
+    TableRow
+    TableCell
+
+fn is_maybe_inline(body: &Body) -> bool:
+    match *body:
+        .MaybeEmphasis(_, _, _) => true
+        .MaybeMath(_, _, _) => true
+        .MaybeSmartQuote(_, _, _) => true
+        .MaybeCode(_, _) => true
+        .MaybeHtml => true
+        .MaybeLinkOpen => true
+        .MaybeLinkClose(_) => true
+        .MaybeImage => true
+        _ => false
+
+fn is_inline(body: &Body) -> bool:
+    if is_maybe_inline(body):
+        return true
+    match *body:
+        .Emphasis => true
+        .Strong => true
+        .Strikethrough => true
+        .Math(_, _) => true
+        .Code(_) => true
+        .Link(_) => true
+        .Image(_) => true
+        .FootnoteReference(_) => true
+        .TaskListMarker(_) => true
+        .InlineHtml => true
+        .OwnedInlineHtml(_) => true
+        .SynthesizeText(_) => true
+        .SynthesizeChar(_) => true
+        .Html => true
+        .Text(_) => true
+        .SoftBreak => true
+        .HardBreak(_) => true
+        _ => false
+
+fn is_block(body: &Body) -> bool:
+    !is_inline(body)
+
+fn is_list(body: &Body) -> bool:
+    match *body:
+        .List(_, _, _) => true
+        .DefinitionList(_) => true
+        _ => false
+
+fn is_maybe_math(body: &Body) -> bool:
+    match *body:
+        .MaybeMath(_, _, _) => true
+        _ => false
+
+fn bq_kind(tag: BqTag) -> BlockQuoteKind:
+    match tag:
+        .Note => .Note
+        .Tip => .Tip
+        .Important => .Important
+        .Warning => .Warning
+        .Caution => .Caution
+
+@derive(Eq, Debug)
+struct Item:
+    start: usize
+    end: usize
+    body: Body
+
+struct Node:
+    item: Item
+    child: usize = 0
+    next: usize = 0
+
+struct LinkData:
+    link_type: LinkType
+    dest: string
+    title: string
+    id: string
+
+struct HeadingAttrs:
+    id: string?
+    classes: List[string]
+
+struct LinkDef:
+    dest: string
+    title: string?
+
+struct InlineEl:
+    start: usize
+    count: usize
+    run_length: usize
+    c: u8
+    both: bool
+
+@derive(Eq, Debug)
+enum LinkTy:
+    Link
+    Image
+    Disabled
+
+struct LinkEl:
+    node: usize
+    ty: LinkTy
+
+@derive(Eq, Debug)
+enum Mode:
+    Scan
+    Active
+    Disabled
+
+## How a link label scan treats a line break.
+@derive(Eq, Debug)
+enum Lb:
+    Refuse
+    Containers
+    Refdef
+
+enum RefLabel:
+    Link(label: string)
+    Footnote(label: string)
+
+enum RefScan:
+    LinkLabel(label: string, end: usize)
+    Collapsed(next: usize)
+    UnexpectedFootnote
+    Failed
+
+struct HtmlBuf:
+    buffer: List[u8] = []
+    last: usize = 0
+
+## UniCase-style key for reference and footnote labels.
+fn fold(label: string) -> string:
+    label.lower().replace("ß", "ss")
+
+struct Parser:
+    text: string
+    b: List[u8]
+    len: usize
+    nodes: List[Node]
+    spine: List[usize] = []
+    cur: usize = 0
+    # first pass
+    begin_list_item: usize? = .None
+    last_line_blank: bool = false
+    next_paragraph_task: Item? = .None
+    brace_stack: List[u8] = []
+    brace_next: usize = 0
+    missing_cells: usize = 0
+    # allocations
+    refdefs: Map[string, LinkDef] = {}
+    footdefs: Map[string, usize] = {}
+    links: List[LinkData] = []
+    cows: List[string] = []
+    alignments: List[List[Alignment]] = []
+    headings: List[HeadingAttrs] = []
+    # inline passes
+    inline_stack: List[InlineEl] = []
+    lower_bounds: List[usize] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    link_stack: List[LinkEl] = []
+    link_disabled_ix: usize = 0
+    code_q: Map[usize, List[usize]] = {}
+    code_head: Map[usize, usize] = {}
+    code_seen_first: bool = false
+    math_q: Map[u8, List[(usize, bool, bool)]] = {}
+    math_head: Map[u8, usize] = {}
+    html_guard: HtmlScanGuard = HtmlScanGuard {}
+    link_ref_expansion_limit: usize = 0
+
+impl Parser:
+    # ---- tree ----
+
+    fn create_node(&mut self, item: Item) -> usize:
+        self.nodes.push(Node { item: item })
+        self.nodes.len() - 1
+
+    fn append(&mut self, item: Item) -> usize:
+        ix := self.create_node(item)
+        if self.cur != 0:
+            self.nodes[self.cur].next = ix
+        else if self.spine.len() > 0:
+            parent := self.spine[self.spine.len() - 1]
+            self.nodes[parent].child = ix
+        self.cur = ix
+        ix
+
+    fn add(&mut self, start: usize, end: usize, body: Body) -> usize:
+        self.append(Item { start: start, end: end, body: body })
+
+    fn push(&mut self) -> usize:
+        cur_ix := self.cur
+        self.spine.push(cur_ix)
+        self.cur = self.nodes[cur_ix].child
+        cur_ix
+
+    fn tree_pop(&mut self) -> usize:
+        match self.spine.pop():
+            .Some(ix) =>
+                self.cur = ix
+                ix
+            .None => 0
+
+    fn remove_node(&mut self) -> void:
+        let .Some(ix) = self.spine.pop() else:
+            return
+        self.cur = ix
+        _ := self.nodes.pop()
+        self.nodes[ix].child = 0
+
+    fn peek_up(&self) -> usize:
+        if self.spine.len() == 0: 0 else: self.spine[self.spine.len() - 1]
+
+    fn peek_grandparent(&self) -> usize:
+        if self.spine.len() >= 2: self.spine[self.spine.len() - 2] else: 0
+
+    fn spine_len(&self) -> usize:
+        self.spine.len()
+
+    fn next_sibling(&mut self, ix: usize) -> void:
+        self.cur = self.nodes[ix].next
+
+    fn body(&self, ix: usize) -> Body:
+        self.nodes[ix].item.body
+
+    fn set_body(&mut self, ix: usize, body: Body) -> void:
+        self.nodes[ix].item.body = body
+
+    fn truncate_to_parent(&mut self, child_ix: usize) -> void:
+        next := self.nodes[child_ix].next
+        self.nodes[child_ix].next = 0
+        if self.cur != 0:
+            self.nodes[self.cur].next = next
+        else if self.spine.len() > 0:
+            parent := self.peek_up()
+            self.nodes[parent].child = next
+        if next != 0:
+            self.cur = next
+        else:
+            _ := self.tree_pop()
+
+    fn truncate_siblings(&mut self, end_byte_ix: usize) -> void:
+        parent_ix := self.peek_up()
+        let next_child = self.nodes[parent_ix].child
+        let prev_child = 0
+        while next_child != 0:
+            child_ix := next_child
+            child_end := self.nodes[child_ix].item.end
+            if child_end < end_byte_ix:
+                prev_child = child_ix
+                next_child = self.nodes[child_ix].next
+                continue
+            else if child_end == end_byte_ix:
+                self.nodes[child_ix].next = 0
+                self.cur = child_ix
+            else if self.nodes[child_ix].item.start == end_byte_ix:
+                escaped := match self.body(child_ix):
+                    .Text(e) => e
+                    _ => false
+                if escaped:
+                    self.nodes[child_ix].item.start = end_byte_ix - 1
+                    self.nodes[child_ix].item.end = end_byte_ix
+                    self.cur = child_ix
+                else if prev_child != 0:
+                    self.nodes[prev_child].next = 0
+                    self.cur = prev_child
+                else:
+                    self.nodes[parent_ix].child = 0
+                    self.cur = 0
+            else:
+                self.nodes[child_ix].item.end = end_byte_ix
+                self.nodes[child_ix].next = 0
+                self.cur = child_ix
+            break
+
+    fn append_text(&mut self, start: usize, end: usize, backslash_escaped: bool) -> void:
+        if end > start:
+            if self.cur != 0:
+                match self.body(self.cur):
+                    .Text(_) =>
+                        if self.nodes[self.cur].item.end == start:
+                            self.nodes[self.cur].item.end = end
+                            return
+                    _ => pass
+            _ := self.add(start, end, .Text(backslash_escaped))
+
+    fn is_in_table(&self) -> bool:
+        let k = self.spine.len()
+        while k > 0:
+            k -= 1
+            body := self.body(self.spine[k])
+            match body:
+                .Table(_) => return true
+                .TableHead => pass
+                .TableRow => pass
+                .TableCell => pass
+                other =>
+                    if !is_inline(&other):
+                        return false
+        false
+
+    # ---- allocations ----
+
+    fn alloc_cow(&mut self, text: string) -> usize:
+        self.cows.push(text)
+        self.cows.len() - 1
+
+    fn alloc_link(&mut self, link_type: LinkType, dest: string, title: string, id: string) -> usize:
+        self.links.push(LinkData { link_type: link_type, dest: dest, title: title, id: id })
+        self.links.len() - 1
+
+    # ---- containers ----
+
+    fn scan_containers(&self, ls: &mut LineStart) -> usize:
+        let i = 0
+        for node_ix in self.spine:
+            match self.body(node_ix):
+                .BlockQuote(_) =>
+                    save := *ls
+                    _ := ls.scan_space(&self.b, 3)
+                    if !ls.scan_blockquote_marker(&self.b):
+                        *ls = save
+                        break
+                .ListItem(indent) =>
+                    save := *ls
+                    if !ls.scan_space(&self.b, indent) && !ls.is_at_eol(&self.b):
+                        *ls = save
+                        break
+                .DefinitionListDefinition(indent) =>
+                    save := *ls
+                    if !ls.scan_space(&self.b, indent) && !ls.is_at_eol(&self.b):
+                        *ls = save
+                        break
+                _ => pass
+            i += 1
+        i
+
+    fn line_start(&self, at: usize) -> LineStart:
+        LineStart::new(at, self.len)
+
+    fn containers_match(&self, ls: &mut LineStart) -> bool:
+        self.scan_containers(ls) == self.spine_len()
+
+    # ---- first pass ----
+
+    fn run_first_pass(&mut self) -> void:
+        let ix = 0
+        while ix < self.len:
+            ix = self.parse_block(ix)
+        while self.spine_len() > 0:
+            self.fp_pop(ix)
+
+    fn parse_block(&mut self, start_ix0: usize) -> usize:
+        let start_ix = start_ix0
+        let mut ls = self.line_start(start_ix)
+        self.brace_stack.clear()
+        self.brace_next = 0
+        i := self.scan_containers(&mut ls)
+        n := self.spine_len()
+        for _ in i..n:
+            self.fp_pop(start_ix)
+
+        # old footnotes
+        up := self.peek_up()
+        if up != 0:
+            match self.body(up):
+                .FootnoteDefinition(_) =>
+                    if self.last_line_blank:
+                        self.fp_pop(start_ix)
+                _ => pass
+        container_start0 := start_ix + ls.bytes_scanned()
+        match self.parse_footnote(container_start0):
+            .Some(bytecount) =>
+                start_ix = container_start0 + bytecount
+                start_ix += scan_blank_line(&self.b, start_ix, self.len).unwrap_or(0)
+                ls = self.line_start(start_ix)
+            .None => pass
+
+        while true:
+            save := ls
+            outer_indent := ls.scan_space_upto(&self.b, 4)
+            if outer_indent >= 4:
+                ls = save
+                break
+            fn_start := start_ix + ls.bytes_scanned()
+            match self.parse_footnote(fn_start):
+                .Some(bytecount) =>
+                    start_ix = fn_start + bytecount
+                    ls = self.line_start(start_ix)
+                    continue
+                .None => pass
+            container_start := start_ix + ls.bytes_scanned()
+            match ls.scan_list_marker_with_indent(&self.b, outer_indent):
+                .Some((ch, index, indent)) =>
+                    after_marker := start_ix + ls.bytes_scanned()
+                    self.continue_list(container_start - outer_indent, ch, index)
+                    _ := self.add(container_start - outer_indent, after_marker, .ListItem(indent))
+                    _ := self.push()
+                    match scan_blank_line(&self.b, after_marker, self.len):
+                        .Some(n2) =>
+                            self.begin_list_item = .Some(after_marker + n2)
+                            return after_marker + n2
+                        .None => pass
+                    match ls.scan_task_list_marker(&self.b):
+                        .Some(checked) =>
+                            task := Item {
+                                start: after_marker,
+                                end: start_ix + ls.bytes_scanned(),
+                                body: .TaskListMarker(checked),
+                            }
+                            match scan_blank_line(&self.b, task.end, self.len):
+                                .Some(n2) =>
+                                    _ := self.append(task)
+                                    self.begin_list_item = .Some(task.end + n2)
+                                    return task.end + n2
+                                .None => self.next_paragraph_task = .Some(task)
+                        .None => pass
+                    continue
+                .None => pass
+            # definition lists
+            let def_indent: usize? = .None
+            if self.cur != 0:
+                eligible := match self.body(self.cur):
+                    .Paragraph => true
+                    .MaybeDefinitionListTitle => true
+                    .DefinitionListDefinition(_) => true
+                    _ => false
+                if eligible:
+                    def_indent = ls.scan_definition_list_definition_marker_with_indent(
+                        &self.b,
+                        outer_indent,
+                    )
+            match def_indent:
+                .Some(indent) =>
+                    cur := self.cur
+                    child := self.nodes[cur].child
+                    match self.body(cur):
+                        .Paragraph =>
+                            self.set_body(cur, .DefinitionList(true))
+                            start := self.nodes[cur].item.start
+                            end := self.nodes[cur].item.end
+                            title_idx := self.create_node(
+                                Item { start: start, end: end, body: .DefinitionListTitle },
+                            )
+                            self.nodes[title_idx].child = child
+                            self.nodes[cur].child = title_idx
+                            _ := self.push()
+                        .MaybeDefinitionListTitle => self.set_body(cur, .DefinitionListTitle)
+                        _ => pass
+                    after_marker := start_ix + ls.bytes_scanned()
+                    _ := self.add(
+                        container_start - outer_indent,
+                        after_marker,
+                        .DefinitionListDefinition(indent),
+                    )
+                    up2 := self.peek_up()
+                    if up2 != 0:
+                        match self.body(up2):
+                            .DefinitionList(_) =>
+                                if self.last_line_blank:
+                                    self.set_body(up2, .DefinitionList(false))
+                                    self.last_line_blank = false
+                            _ => pass
+                    _ := self.push()
+                    match scan_blank_line(&self.b, after_marker, self.len):
+                        .Some(n2) =>
+                            self.begin_list_item = .Some(after_marker + n2)
+                            return after_marker + n2
+                        .None => pass
+                    continue
+                .None => pass
+            if ls.scan_blockquote_marker(&self.b):
+                kind := ls.scan_blockquote_tag(&self.b).map(fn(t): bq_kind(t))
+                self.finish_list(start_ix)
+                _ := self.add(container_start, 0, .BlockQuote(kind))
+                _ := self.push()
+                if kind.is_some():
+                    ix := start_ix + ls.bytes_scanned()
+                    let mut lazy = self.line_start(ix)
+                    current := self.containers_match(&mut lazy)
+                    if (
+                        !lazy.scan_space(&self.b, 4)
+                        && self.scan_paragraph_interrupt(ix + lazy.bytes_scanned(), current)
+                    ):
+                        return ix
+                    ls = lazy
+                    ls.scan_all_space(&self.b)
+                    start_ix = ix
+                    break
+                continue
+            ls = save
+            break
+
+        ix := start_ix + ls.bytes_scanned()
+        match scan_blank_line(&self.b, ix, self.len):
+            .Some(n2) =>
+                up3 := self.peek_up()
+                if up3 != 0:
+                    match self.body(up3):
+                        .BlockQuote(_) => pass
+                        .ListItem(_) if self.begin_list_item.is_some() =>
+                            self.last_line_blank = true
+                            self.set_body(up3, .ListItem(0))
+                        .DefinitionListDefinition(_) if self.begin_list_item.is_some() =>
+                            self.last_line_blank = true
+                            self.set_body(up3, .DefinitionListDefinition(0))
+                        _ => self.last_line_blank = true
+                else:
+                    self.last_line_blank = true
+                return ix + n2
+            .None => pass
+
+        remaining_space := ls.remaining_space()
+        indent := ls.scan_space_upto(&self.b, 4)
+        if indent == 4:
+            self.finish_list(start_ix)
+            ix2 := start_ix + ls.bytes_scanned()
+            rs := ls.remaining_space()
+            return self.parse_indented_code_block(ix2, rs)
+
+        ix3 := start_ix + ls.bytes_scanned()
+        if self.b[ix3] == 60:
+            match get_html_end_tag(&self.b, ix3 + 1, self.len):
+                .Some(end_tag) =>
+                    self.finish_list(start_ix)
+                    return self.parse_html_block_type_1_to_5(ix3, end_tag, remaining_space, indent)
+                .None => pass
+            if starts_html_block_type_6(&self.b, ix3 + 1, self.len):
+                self.finish_list(start_ix)
+                return self.parse_html_block_type_6_or_7(ix3, remaining_space, indent)
+            if self.scan_html_type_7(ix3).is_some():
+                self.finish_list(start_ix)
+                return self.parse_html_block_type_6_or_7(ix3, remaining_space, indent)
+
+        match scan_hrule(&self.b, ix3, self.len):
+            .Ok(n2) =>
+                self.finish_list(start_ix)
+                _ := self.add(ix3, ix3 + n2, .Rule)
+                return ix3 + n2
+            .Err(_) => pass
+
+        match scan_atx_heading(&self.b, ix3, self.len):
+            .Some(level) =>
+                self.finish_list(start_ix)
+                return self.parse_atx_heading(ix3, level)
+            .None => pass
+
+        match scan_code_fence(&self.b, ix3, self.len):
+            .Some((n2, fence_ch)) =>
+                self.finish_list(start_ix)
+                return self.parse_fenced_code_block(ix3, indent, fence_ch, n2)
+            .None => pass
+
+        while true:
+            let .Some((bytecount, label, def)) = self.parse_refdef_total(
+                start_ix + ls.bytes_scanned(),
+            ) else:
+                break
+            key := fold(label)
+            if !self.refdefs.contains_key(key):
+                self.refdefs[key] = def
+            container_start := start_ix + ls.bytes_scanned()
+            let ix4 = container_start + bytecount
+            match scan_blank_line(&self.b, ix4, self.len):
+                .Some(nl) =>
+                    ix4 += nl
+                    let mut lazy = self.line_start(ix4)
+                    current := self.containers_match(&mut lazy)
+                    if (
+                        !lazy.scan_space(&self.b, 4)
+                        && self.scan_paragraph_interrupt(ix4 + lazy.bytes_scanned(), current)
+                    ):
+                        self.finish_list(start_ix)
+                        return ix4
+                    ls = lazy
+                    ls.scan_all_space(&self.b)
+                    start_ix = ix4
+                .None =>
+                    self.finish_list(start_ix)
+                    return ix4
+
+        ix5 := start_ix + ls.bytes_scanned()
+        self.parse_paragraph(ix5)
+
+    # ---- tables ----
+
+    fn parse_table(&mut self, table_cols: usize, head_start: usize, body_start: usize) -> usize?:
+        self.missing_cells = 0
+        let .Some((_, thead_ix)) = self.parse_table_row_inner(head_start, table_cols) else:
+            return .None
+        self.set_body(thead_ix, .TableHead)
+        let ix = body_start
+        while true:
+            let .Some((next_ix, _)) = self.parse_table_row(ix, table_cols) else:
+                break
+            ix = next_ix
+        self.fp_pop(ix)
+        .Some(ix)
+
+    fn parse_table_row_inner(&mut self, ix0: usize, row_cells: usize) -> (usize, usize)?:
+        let ix = ix0
+        let cells = 0
+        let final_cell = 0
+        old_cur := self.cur
+        row_ix := self.add(ix, 0, .TableRow)
+        _ := self.push()
+        while true:
+            ix += scan_chb(&self.b, ix, self.len, 124)
+            start_ix := ix
+            ix += count_ws_no_nl(&self.b, ix, self.len)
+            match scan_eol(&self.b, ix, self.len):
+                .Some(eol) =>
+                    ix += eol
+                    break
+                .None => pass
+            cell_ix := self.add(start_ix, ix, .TableCell)
+            _ := self.push()
+            let (next_ix, _) = self.parse_line(ix, .None, .Active)
+            self.nodes[cell_ix].item.end = next_ix
+            _ := self.tree_pop()
+            ix = next_ix
+            cells += 1
+            if cells == row_cells:
+                final_cell = cell_ix
+        if old_cur != 0 && cells == 0:
+            self.fp_pop(ix)
+            self.nodes[old_cur].next = 0
+            return .None
+        for _ in cells..row_cells:
+            if self.missing_cells >= MAX_AUTOCOMPLETED_CELLS:
+                return .None
+            self.missing_cells += 1
+            _ := self.add(ix, ix, .TableCell)
+        if final_cell != 0:
+            self.nodes[final_cell].next = 0
+        self.fp_pop(ix)
+        .Some((ix, row_ix))
+
+    fn parse_table_row(&mut self, ix0: usize, row_cells: usize) -> (usize, usize)?:
+        let ix = ix0
+        let mut ls = self.line_start(ix)
+        current := self.containers_match(&mut ls)
+        if !current:
+            return .None
+        ls.scan_all_space(&self.b)
+        ix += ls.bytes_scanned()
+        if self.scan_paragraph_interrupt_no_table(ix, current):
+            return .None
+        self.parse_table_row_inner(ix, row_cells)
+
+    # ---- paragraphs ----
+
+    fn parse_paragraph(&mut self, start_ix: usize) -> usize:
+        let body = Body.Paragraph
+        up := self.peek_up()
+        let in_deflist = false
+        if up != 0:
+            match self.body(up):
+                .DefinitionList(_) => in_deflist = true
+                _ => pass
+        if in_deflist:
+            let at_def = true
+            if self.cur != 0:
+                at_def = match self.body(self.cur):
+                    .DefinitionListDefinition(_) => true
+                    _ => false
+            if at_def:
+                self.last_line_blank = false
+                body = .MaybeDefinitionListTitle
+            else:
+                self.finish_list(start_ix)
+        else:
+            self.finish_list(start_ix)
+        node_ix := self.add(start_ix, 0, body)
+        _ := self.push()
+        match self.next_paragraph_task:
+            .Some(task) =>
+                _ := self.append(task)
+                self.next_paragraph_task = .None
+            .None => pass
+
+        let ix = start_ix
+        while true:
+            mode := if ix == start_ix: Mode.Scan else: Mode.Disabled
+            let (next_ix, brk) = self.parse_line(ix, .None, mode)
+            match brk:
+                .Some(Item { start: _, end: _, body: .Table(alignment_ix) }) =>
+                    table_cols := self.alignments[alignment_ix].len()
+                    self.set_body(node_ix, .Table(alignment_ix))
+                    self.nodes[node_ix].child = 0
+                    _ := self.tree_pop()
+                    if body == .MaybeDefinitionListTitle:
+                        self.finish_list(ix)
+                    _ := self.push()
+                    match self.parse_table(table_cols, ix, next_ix):
+                        .Some(end_ix) => return end_ix
+                        .None => pass
+                _ => pass
+
+            ix = next_ix
+            let mut ls = self.line_start(ix)
+            current := self.containers_match(&mut ls)
+            let trailing_backslash: usize? = .None
+            match brk:
+                .Some(Item { start: s, end: _, body: .HardBreak(true) }) =>
+                    if self.b[s] == 92:
+                        trailing_backslash = .Some(s)
+                _ => pass
+            if !ls.scan_space(&self.b, 4):
+                ix_new := ix + ls.bytes_scanned()
+                if current:
+                    match self.parse_setext_heading(ix_new, node_ix, trailing_backslash.is_some()):
+                        .Some(ix_setext) =>
+                            match trailing_backslash:
+                                .Some(pos) => self.append_text(pos, pos + 1, false)
+                                .None => pass
+                            self.fp_pop(ix_setext)
+                            if body == .MaybeDefinitionListTitle:
+                                self.finish_list(ix)
+                            return ix_setext
+                        .None => pass
+                if self.scan_paragraph_interrupt(ix_new, current):
+                    match trailing_backslash:
+                        .Some(pos) => self.append_text(pos, pos + 1, false)
+                        .None => pass
+                    break
+            ls.scan_all_space(&self.b)
+            if ls.is_at_eol(&self.b):
+                match trailing_backslash:
+                    .Some(pos) => self.append_text(pos, pos + 1, false)
+                    .None => pass
+                break
+            ix = next_ix + ls.bytes_scanned()
+            match brk:
+                .Some(item) => _ := self.append(item)
+                .None => pass
+        self.fp_pop(ix)
+        ix
+
+    fn parse_setext_heading(
+        &mut self,
+        ix: usize,
+        node_ix: usize,
+        has_trailing_content: bool,
+    ) -> usize?:
+        let .Some((n, level)) = scan_setext_heading(&self.b, ix, self.len) else:
+            return .None
+        let attrs: HeadingAttrs? = .None
+        if self.cur != 0:
+            cur_ix := self.cur
+            parent_ix := self.peek_up()
+            header_start := self.nodes[parent_ix].item.start
+            header_end := self.nodes[cur_ix].item.end
+            let (content_end, found) = self.extract_and_parse_heading_attribute_block(
+                header_start,
+                header_end,
+            )
+            attrs = found
+            let new_end = content_end
+            if !has_trailing_content:
+                let last_line_start = header_start
+                if attrs.is_some():
+                    while true:
+                        next_line_start := (
+                            last_line_start
+                            + scan_nextline(&self.b, last_line_start, content_end)
+                        )
+                        if next_line_start >= content_end:
+                            break
+                        let mut ls = LineStart::new(next_line_start, content_end)
+                        if self.scan_containers(&mut ls) != self.spine_len():
+                            break
+                        last_line_start = next_line_start + ls.bytes_scanned()
+                trailing := rev_count_ws_no_nl(&self.b, last_line_start, content_end)
+                new_end = content_end - trailing
+            if attrs.is_some():
+                self.truncate_siblings(new_end)
+            if self.cur != 0:
+                self.nodes[self.cur].item.end = new_end
+        attrs_ix := match attrs:
+            .Some(a) =>
+                self.headings.push(a)
+                self.headings.len()
+            .None => 0
+        self.set_body(node_ix, .Heading(level, attrs_ix))
+        .Some(ix + n)
+
+    # ---- lines ----
+
+    fn can_open(&self, start: usize, ix: usize, run_len: usize, mode: Mode) -> bool:
+        after := ix + run_len
+        if after >= self.len:
+            return false
+        next_char := decode_at(&self.b, after)
+        if is_unicode_whitespace(next_char):
+            return false
+        if ix == start:
+            return true
+        if mode == .Active:
+            if self.b[ix - 1] == 124 && !(ix - start >= 2 && self.b[ix - 2] == 92):
+                return true
+            if next_char == 124:
+                return false
+        delim := self.b[ix]
+        if delim == 42 && !is_punctuation(next_char):
+            return true
+        if delim == 126 && run_len > 1:
+            return true
+        prev_char := decode_before(&self.b, ix)
+        if delim == 126 && prev_char == 126 && !is_punctuation(next_char):
+            return true
+        (
+            is_unicode_whitespace(prev_char)
+            || (is_punctuation(prev_char) && (delim != 39 || !(prev_char == 93 || prev_char == 41)))
+        )
+
+    fn can_close(&self, start: usize, ix: usize, run_len: usize, mode: Mode) -> bool:
+        if ix == start:
+            return false
+        prev_char := decode_before(&self.b, ix)
+        if is_unicode_whitespace(prev_char):
+            return false
+        after := ix + run_len
+        if after >= self.len:
+            return true
+        next_char := decode_at(&self.b, after)
+        if mode == .Active:
+            if self.b[ix - 1] == 124 && !(ix - start >= 2 && self.b[ix - 2] == 92):
+                return false
+            if next_char == 124:
+                return true
+        delim := self.b[ix]
+        if (delim == 42 || (delim == 126 && run_len > 1)) && !is_punctuation(prev_char):
+            return true
+        if delim == 126 && prev_char == 126:
+            return true
+        is_unicode_whitespace(next_char) || is_punctuation(next_char)
+
+    ## Parse a line, appending text and items. Returns the offset after the
+    ## line and an item for the break.
+    fn parse_line(&mut self, start: usize, end: usize?, mode: Mode) -> (usize, Item?):
+        bytes_len := end.unwrap_or(self.len)
+        let pipes = 0
+        let last_pipe_ix = start
+        let begin_text = start
+        let be = false
+        let ix = start
+        while ix < bytes_len:
+            byte := self.b[ix]
+            if !SPECIAL[usize(byte)]:
+                ix += 1
+                continue
+            let skip = 0
+            if byte == 10 || byte == 13:
+                if mode == .Active:
+                    break
+                let i = ix
+                eol_bytes := scan_eol(&self.b, ix, bytes_len).unwrap_or(1)
+                end_ix := ix + eol_bytes
+                trailing_backslashes := rev_count_byte(&self.b, 0, ix, 92)
+                if trailing_backslashes % 2 == 1 && end_ix < bytes_len:
+                    i -= 1
+                    self.append_text(begin_text, i, be)
+                    return (end_ix, .Some(Item { start: i, end: end_ix, body: .HardBreak(true) }))
+                if mode == .Scan && pipes > 0:
+                    next_line_ix := ix + eol_bytes
+                    let mut ls = LineStart::new(next_line_ix, bytes_len)
+                    if self.scan_containers(&mut ls) == self.spine_len():
+                        table_head_ix := next_line_ix + ls.bytes_scanned()
+                        let (head_bytes, alignment) = scan_table_head(
+                            &self.b,
+                            table_head_ix,
+                            bytes_len,
+                        )
+                        if head_bytes > 0:
+                            header_count := count_header_cols(
+                                &self.b,
+                                bytes_len,
+                                pipes,
+                                start,
+                                last_pipe_ix,
+                            )
+                            if alignment.len() == header_count:
+                                self.alignments.push(alignment)
+                                alignment_ix := self.alignments.len() - 1
+                                end_ix2 := table_head_ix + head_bytes
+                                return (
+                                    end_ix2,
+                                    .Some(
+                                        Item { start: i, end: end_ix2, body: .Table(alignment_ix) },
+                                    ),
+                                )
+                trailing_ws := rev_count_ws_no_nl(&self.b, 0, ix)
+                if trailing_ws >= 2:
+                    i -= trailing_ws
+                    self.append_text(begin_text, i, be)
+                    return (end_ix, .Some(Item { start: i, end: end_ix, body: .HardBreak(false) }))
+                self.append_text(begin_text, ix - trailing_ws, be)
+                return (end_ix, .Some(Item { start: i, end: end_ix, body: .SoftBreak }))
+            else if byte == 92:
+                if ix + 1 < bytes_len && is_ascii_punctuation(self.b[ix + 1]):
+                    self.append_text(begin_text, ix, be)
+                    if self.b[ix + 1] == 96:
+                        count := 1 + count_byte(&self.b, ix + 2, bytes_len, 96)
+                        _ := self.add(ix + 1, ix + count + 1, .MaybeCode(count, true))
+                        begin_text = ix + 1 + count
+                        be = false
+                        skip = count
+                    else if self.b[ix + 1] == 124 && mode == .Active:
+                        begin_text = ix + 1
+                        be = false
+                        skip = 1
+                    else if (
+                        ix + 2 < bytes_len
+                        && self.b[ix + 1] == 92
+                        && self.b[ix + 2] == 124
+                        && mode == .Active
+                    ):
+                        begin_text = ix + 2
+                        be = true
+                        skip = 2
+                    else:
+                        begin_text = ix + 1
+                        be = true
+                        skip = 1
+            else if byte == 42 || byte == 95 || byte == 126:
+                count := 1 + count_byte(&self.b, ix + 1, self.len, byte)
+                can_open := self.can_open(start, ix, count, mode)
+                can_close := self.can_close(start, ix, count, mode)
+                valid := byte != 126 || count <= 2
+                if (can_open || can_close) && valid:
+                    self.append_text(begin_text, ix, be)
+                    be = false
+                    for k in 0..count:
+                        _ := self.add(
+                            ix + k,
+                            ix + k + 1,
+                            .MaybeEmphasis(count - k, can_open, can_close),
+                        )
+                    begin_text = ix + count
+                skip = count - 1
+            else if byte == 36:
+                can_open := ix + 1 < self.len && !is_ascii_whitespace(self.b[ix + 1])
+                can_close := ix > start && ix > 0 && !is_ascii_whitespace(self.b[ix - 1])
+                let brace: u8 = 255
+                if self.brace_stack.len() > MATH_BRACE_CONTEXT_MAX_NESTING:
+                    brace = u8(self.brace_next)
+                else if self.brace_stack.len() > 0:
+                    brace = self.brace_stack[self.brace_stack.len() - 1]
+                else:
+                    self.brace_stack.push(255)
+                self.append_text(begin_text, ix, be)
+                _ := self.add(ix, ix + 1, .MaybeMath(can_open, can_close, brace))
+                begin_text = ix + 1
+            else if byte == 123:
+                depth := self.brace_stack.len()
+                if depth == MATH_BRACE_CONTEXT_MAX_NESTING:
+                    self.brace_stack.push(u8(self.brace_next))
+                    self.brace_next = MATH_BRACE_CONTEXT_MAX_NESTING
+                else if depth > MATH_BRACE_CONTEXT_MAX_NESTING:
+                    self.brace_next += 1
+                else if depth > 0:
+                    self.brace_stack.push(u8(self.brace_next))
+                    self.brace_next += 1
+            else if byte == 125:
+                depth := self.brace_stack.len()
+                if depth == 1:
+                    top := self.brace_stack[0]
+                    self.brace_stack[0] = if top == 0: 255 else: top - 1
+                else if depth > MATH_BRACE_CONTEXT_MAX_NESTING:
+                    if self.brace_next <= MATH_BRACE_CONTEXT_MAX_NESTING:
+                        _ := self.brace_stack.pop()
+                    else:
+                        self.brace_next -= 1
+                else:
+                    _ := self.brace_stack.pop()
+            else if byte == 96:
+                self.append_text(begin_text, ix, be)
+                be = false
+                count := 1 + count_byte(&self.b, ix + 1, bytes_len, 96)
+                _ := self.add(ix, ix + count, .MaybeCode(count, false))
+                begin_text = ix + count
+                skip = count - 1
+            else if byte == 60:
+                if ix + 1 >= bytes_len || self.b[ix + 1] != 92:
+                    self.append_text(begin_text, ix, be)
+                    be = false
+                    _ := self.add(ix, ix + 1, .MaybeHtml)
+                    begin_text = ix + 1
+            else if byte == 33:
+                if ix + 1 < bytes_len && self.b[ix + 1] == 91:
+                    self.append_text(begin_text, ix, be)
+                    be = false
+                    _ := self.add(ix, ix + 2, .MaybeImage)
+                    begin_text = ix + 2
+                    skip = 1
+            else if byte == 91:
+                self.append_text(begin_text, ix, be)
+                be = false
+                _ := self.add(ix, ix + 1, .MaybeLinkOpen)
+                begin_text = ix + 1
+            else if byte == 93:
+                self.append_text(begin_text, ix, be)
+                be = false
+                _ := self.add(ix, ix + 1, .MaybeLinkClose(true))
+                begin_text = ix + 1
+            else if byte == 38:
+                match scan_entity(&self.b, ix, bytes_len):
+                    (n, .Some(value)) =>
+                        self.append_text(begin_text, ix, be)
+                        be = false
+                        cow := self.alloc_cow(value)
+                        _ := self.add(ix, ix + n, .SynthesizeText(cow))
+                        begin_text = ix + n
+                        skip = n - 1
+                    _ => pass
+            else if byte == 124:
+                if ix != 0 && self.b[ix - 1] == 92:
+                    pass
+                else if mode == .Active:
+                    break
+                else:
+                    last_pipe_ix = ix
+                    pipes += 1
+            else if byte == 46:
+                if ix + 2 < bytes_len && self.b[ix + 1] == 46 && self.b[ix + 2] == 46:
+                    self.append_text(begin_text, ix, be)
+                    be = false
+                    _ := self.add(ix, ix + 3, .SynthesizeChar("…"))
+                    begin_text = ix + 3
+                    skip = 2
+            else if byte == 45:
+                count := 1 + count_byte(&self.b, ix + 1, bytes_len, 45)
+                if count > 1:
+                    let body = Body.SynthesizeChar("–")
+                    if count == 3:
+                        body = .SynthesizeChar("—")
+                    else if count > 3:
+                        let ems = 0
+                        let ens = 0
+                        r := count % 6
+                        if r == 0 || r == 3:
+                            ems = count / 3
+                        else if r == 2 || r == 4:
+                            ens = count / 2
+                        else if r == 1:
+                            ems = count / 3 - 1
+                            ens = 2
+                        else:
+                            ems = count / 3
+                            ens = 1
+                        cow := self.alloc_cow("—".repeat(ems) + "–".repeat(ens))
+                        body = .SynthesizeText(cow)
+                    self.append_text(begin_text, ix, be)
+                    be = false
+                    _ := self.add(ix, ix + count, body)
+                    begin_text = ix + count
+                    skip = count - 1
+            else if byte == 39 || byte == 34:
+                can_open := self.can_open(start, ix, 1, mode)
+                can_close := self.can_close(start, ix, 1, mode)
+                self.append_text(begin_text, ix, be)
+                be = false
+                _ := self.add(ix, ix + 1, .MaybeSmartQuote(byte, can_open, can_close))
+                begin_text = ix + 1
+            ix += skip + 1
+        final_ix := ix
+        hi := if final_ix > bytes_len: bytes_len else: final_ix
+        if begin_text <= hi:
+            trailing := rev_count_ws_no_nl(&self.b, begin_text, hi)
+            self.append_text(begin_text, final_ix - trailing, be)
+        (final_ix, .None)
+
+    # ---- HTML blocks ----
+
+    fn parse_html_block_type_1_to_5(
+        &mut self,
+        start_ix: usize,
+        end_tag: string,
+        remaining_space0: usize,
+        indent0: usize,
+    ) -> usize:
+        let remaining_space = remaining_space0
+        let indent = indent0
+        _ := self.add(start_ix, 0, .HtmlBlock)
+        _ := self.push()
+        let ix = start_ix
+        let end_ix = 0
+        while true:
+            line_start_ix := ix
+            ix += scan_nextline(&self.b, ix, self.len)
+            self.append_html_line(
+                if remaining_space > indent: remaining_space else: indent,
+                line_start_ix,
+                ix,
+            )
+            let mut ls = self.line_start(ix)
+            n := self.scan_containers(&mut ls)
+            if n < self.spine_len():
+                end_ix = ix
+                break
+            if self.text.slice(line_start_ix, ix).contains(end_tag):
+                end_ix = ix
+                break
+            next_line_ix := ix + ls.bytes_scanned()
+            if next_line_ix == self.len:
+                end_ix = next_line_ix
+                break
+            ix = next_line_ix
+            remaining_space = ls.remaining_space()
+            indent = 0
+        self.fp_pop(end_ix)
+        ix
+
+    fn parse_html_block_type_6_or_7(
+        &mut self,
+        start_ix: usize,
+        remaining_space0: usize,
+        indent0: usize,
+    ) -> usize:
+        let remaining_space = remaining_space0
+        let indent = indent0
+        _ := self.add(start_ix, 0, .HtmlBlock)
+        _ := self.push()
+        let ix = start_ix
+        let end_ix = 0
+        while true:
+            line_start_ix := ix
+            ix += scan_nextline(&self.b, ix, self.len)
+            self.append_html_line(
+                if remaining_space > indent: remaining_space else: indent,
+                line_start_ix,
+                ix,
+            )
+            let mut ls = self.line_start(ix)
+            n := self.scan_containers(&mut ls)
+            if n < self.spine_len() || ls.is_at_eol(&self.b):
+                end_ix = ix
+                break
+            next_line_ix := ix + ls.bytes_scanned()
+            if (
+                next_line_ix == self.len
+                || scan_blank_line(&self.b, next_line_ix, self.len).is_some()
+            ):
+                end_ix = next_line_ix
+                break
+            ix = next_line_ix
+            remaining_space = ls.remaining_space()
+            indent = 0
+        self.fp_pop(end_ix)
+        ix
+
+    fn parse_indented_code_block(&mut self, start_ix: usize, remaining_space0: usize) -> usize:
+        let remaining_space = remaining_space0
+        _ := self.add(start_ix, 0, .IndentCodeBlock)
+        _ := self.push()
+        let last_nonblank_child = 0
+        let last_nonblank_ix = 0
+        let end_ix = 0
+        self.last_line_blank = false
+        let ix = start_ix
+        while true:
+            line_start_ix := ix
+            ix += scan_nextline(&self.b, ix, self.len)
+            self.append_code_text(remaining_space, line_start_ix, ix)
+            if !self.last_line_blank:
+                last_nonblank_child = self.cur
+                last_nonblank_ix = ix
+                end_ix = ix
+            let mut ls = self.line_start(ix)
+            n := self.scan_containers(&mut ls)
+            if n < self.spine_len() || !(ls.scan_space(&self.b, 4) || ls.is_at_eol(&self.b)):
+                break
+            next_line_ix := ix + ls.bytes_scanned()
+            if next_line_ix == self.len:
+                break
+            ix = next_line_ix
+            remaining_space = ls.remaining_space()
+            self.last_line_blank = scan_blank_line(&self.b, ix, self.len).is_some()
+        if last_nonblank_child != 0:
+            self.nodes[last_nonblank_child].next = 0
+            self.nodes[last_nonblank_child].item.end = last_nonblank_ix
+        self.fp_pop(end_ix)
+        ix
+
+    fn parse_fenced_code_block(
+        &mut self,
+        start_ix: usize,
+        indent: usize,
+        fence_ch: u8,
+        n_fence: usize,
+    ) -> usize:
+        let info_start = start_ix + n_fence
+        info_start += count_ws_no_nl(&self.b, info_start, self.len)
+        let ix = info_start + scan_nextline(&self.b, info_start, self.len)
+        info_end := ix - rev_count_ascii_ws(&self.b, info_start, ix)
+        info := unescape(self.text.slice(info_start, info_end), self.is_in_table())
+        cow := self.alloc_cow(info)
+        _ := self.add(start_ix, 0, .FencedCodeBlock(cow))
+        _ := self.push()
+        while true:
+            let mut ls = self.line_start(ix)
+            n := self.scan_containers(&mut ls)
+            if n < self.spine_len():
+                self.fp_pop(ix)
+                return ix
+            _ := ls.scan_space(&self.b, indent)
+            let mut close = ls
+            if !close.scan_space(&self.b, 4 - indent):
+                close_ix := ix + close.bytes_scanned()
+                match scan_closing_code_fence(&self.b, close_ix, self.len, fence_ch, n_fence):
+                    .Some(n2) =>
+                        ix = close_ix + n2
+                        self.fp_pop(ix)
+                        return ix + scan_blank_line(&self.b, ix, self.len).unwrap_or(0)
+                    .None => pass
+            rs := ls.remaining_space()
+            ix += ls.bytes_scanned()
+            next_ix := ix + scan_nextline(&self.b, ix, self.len)
+            self.append_code_text(rs, ix, next_ix)
+            ix = next_ix
+        ix
+
+    fn append_code_text(&mut self, remaining_space: usize, start: usize, end: usize) -> void:
+        if remaining_space > 0:
+            cow := self.alloc_cow("   ".slice(0, remaining_space))
+            _ := self.add(start, start, .SynthesizeText(cow))
+        if end >= 2 && self.b[end - 2] == 13:
+            self.append_text(start, end - 2, false)
+            self.append_text(end - 1, end, false)
+        else:
+            self.append_text(start, end, false)
+
+    fn append_html_line(&mut self, remaining_space: usize, start: usize, end: usize) -> void:
+        if remaining_space > 0:
+            cow := self.alloc_cow("   ".slice(0, remaining_space))
+            _ := self.add(start, start, .SynthesizeText(cow))
+        if end >= 2 && self.b[end - 2] == 13:
+            _ := self.add(start, end - 2, .Html)
+            _ := self.add(end - 1, end, .Html)
+        else:
+            _ := self.add(start, end, .Html)
+
+    # ---- container bookkeeping ----
+
+    fn fp_pop(&mut self, ix: usize) -> void:
+        cur_ix := self.tree_pop()
+        if cur_ix == 0:
+            return
+        self.nodes[cur_ix].item.end = ix
+        match self.body(cur_ix):
+            .DefinitionList(_) =>
+                self.fixup_end_of_definition_list(cur_ix)
+                self.begin_list_item = .None
+            _ => pass
+        match self.body(cur_ix):
+            .List(true, _, _) =>
+                self.surgerize_tight_list(cur_ix)
+                self.begin_list_item = .None
+            .DefinitionList(true) =>
+                self.surgerize_tight_list(cur_ix)
+                self.begin_list_item = .None
+            _ => pass
+
+    fn finish_list(&mut self, ix: usize) -> void:
+        self.finish_empty_list_item()
+        up := self.peek_up()
+        if up != 0 && is_list(&self.body(up)):
+            self.fp_pop(ix)
+        if self.last_line_blank:
+            gp := self.peek_grandparent()
+            if gp != 0:
+                match self.body(gp):
+                    .List(_, ch, st) => self.set_body(gp, .List(false, ch, st))
+                    .DefinitionList(_) => self.set_body(gp, .DefinitionList(false))
+                    _ => pass
+            self.last_line_blank = false
+
+    fn finish_empty_list_item(&mut self) -> void:
+        match self.begin_list_item:
+            .Some(begin) =>
+                if self.last_line_blank:
+                    up := self.peek_up()
+                    if up != 0:
+                        match self.body(up):
+                            .ListItem(_) => self.fp_pop(begin)
+                            .DefinitionListDefinition(_) => self.fp_pop(begin)
+                            _ => pass
+            .None => pass
+        self.begin_list_item = .None
+
+    fn continue_list(&mut self, start: usize, ch: u8, index: u64) -> void:
+        self.finish_empty_list_item()
+        up := self.peek_up()
+        if up != 0:
+            match self.body(up):
+                .List(_, existing, st) if existing == ch =>
+                    if self.last_line_blank:
+                        self.set_body(up, .List(false, existing, st))
+                        self.last_line_blank = false
+                    return
+                _ => pass
+            self.finish_list(start)
+        _ := self.add(start, 0, .List(true, ch, index))
+        _ := self.push()
+        self.last_line_blank = false
+
+    fn surgerize_tight_list(&mut self, list_ix: usize) -> void:
+        let list_item = self.nodes[list_ix].child
+        while list_item != 0:
+            listitem_ix := list_item
+            firstborn := self.nodes[listitem_ix].child
+            if firstborn != 0:
+                match self.body(firstborn):
+                    .Paragraph => self.nodes[listitem_ix].child = self.nodes[firstborn].child
+                    _ => pass
+                let child = firstborn
+                let node_to_repoint = 0
+                while child != 0:
+                    child_ix := child
+                    let repoint_ix = child_ix
+                    match self.body(child_ix):
+                        .Paragraph =>
+                            child_firstborn := self.nodes[child_ix].child
+                            if child_firstborn != 0:
+                                if node_to_repoint != 0:
+                                    self.nodes[node_to_repoint].next = child_firstborn
+                                let lastborn = child_firstborn
+                                while self.nodes[lastborn].next != 0:
+                                    lastborn = self.nodes[lastborn].next
+                                repoint_ix = lastborn
+                        _ => pass
+                    node_to_repoint = repoint_ix
+                    self.nodes[repoint_ix].next = self.nodes[child_ix].next
+                    child = self.nodes[child_ix].next
+            list_item = self.nodes[listitem_ix].next
+
+    fn fixup_end_of_definition_list(&mut self, list_ix: usize) -> void:
+        let list_item = self.nodes[list_ix].child
+        let previous = 0
+        while list_item != 0:
+            ix := list_item
+            match self.body(ix):
+                .DefinitionListTitle =>
+                    previous = ix
+                    list_item = self.nodes[ix].next
+                .DefinitionListDefinition(_) =>
+                    previous = ix
+                    list_item = self.nodes[ix].next
+                .MaybeDefinitionListTitle =>
+                    self.set_body(ix, .Paragraph)
+                    break
+                _ => break
+        if previous != 0:
+            self.truncate_to_parent(previous)
+
+    # ---- headings ----
+
+    fn parse_atx_heading(&mut self, start: usize, level: usize) -> usize:
+        let ix = start
+        heading_ix := self.add(start, 0, .Root)
+        ix += level
+        match scan_eol(&self.b, ix, self.len):
+            .Some(eol) =>
+                self.nodes[heading_ix].item.end = ix + eol
+                self.set_body(heading_ix, .Heading(level, 0))
+                return ix + eol
+            .None => pass
+        ix += count_ws_no_nl(&self.b, ix, self.len)
+        header_start := ix
+        header_node := self.push()
+        header_end := header_start + scan_nextline(&self.b, header_start, self.len)
+        let (content_end, attrs) = self.extract_and_parse_heading_attribute_block(
+            header_start,
+            header_end,
+        )
+        _ := self.parse_line(ix, .Some(content_end), .Disabled)
+        end := header_end
+        self.nodes[header_node].item.end = end
+        let empty_text_node = false
+        if self.cur != 0:
+            let limit = 0
+            let k = content_end
+            while k > header_start:
+                c := self.b[k - 1]
+                if !(c == 10 || c == 13 || c == 32):
+                    limit = k - header_start
+                    break
+                k -= 1
+            let closer = 0
+            let k2 = header_start + limit
+            while k2 > header_start:
+                if self.b[k2 - 1] != 35:
+                    closer = k2 - header_start
+                    break
+                k2 -= 1
+            if closer == 0:
+                limit = closer
+            else:
+                spaces := rev_count_byte(&self.b, header_start, header_start + closer, 32)
+                if spaces > 0:
+                    limit = closer - spaces
+            self.nodes[self.cur].item.end = limit + header_start
+            if limit == 0:
+                empty_text_node = true
+        if empty_text_node:
+            self.remove_node()
+        else:
+            _ := self.tree_pop()
+        attrs_ix := match attrs:
+            .Some(a) =>
+                self.headings.push(a)
+                self.headings.len()
+            .None => 0
+        self.set_body(heading_ix, .Heading(level, attrs_ix))
+        end
+
+    fn extract_and_parse_heading_attribute_block(
+        &self,
+        header_start: usize,
+        header_end: usize,
+    ) -> (usize, HeadingAttrs?):
+        if header_end <= header_start:
+            return (header_end, .None)
+        let (content_len, range) = extract_attribute_block(&self.b, header_start, header_end)
+        content_end := header_start + content_len
+        let attrs: HeadingAttrs? = match range:
+            .Some((lo, hi)) =>
+                .Some(
+                    parse_inside_attribute_block(
+                        self.text.slice(header_start + lo, header_start + hi),
+                    ),
+                )
+            .None => .None
+        (content_end, attrs)
+
+    # ---- footnotes and reference definitions ----
+
+    fn parse_footnote(&mut self, start: usize) -> usize?:
+        if !(start + 1 < self.len && self.b[start] == 91 && self.b[start + 1] == 94):
+            return .None
+        let .Some((i0, label)) = self.parse_refdef_label(start + 2) else:
+            return .None
+        let i = i0 + 2
+        if scan_chb(&self.b, start + i, self.len, 58) == 0:
+            return .None
+        i += 1
+        self.finish_list(start)
+        up := self.peek_up()
+        if up != 0:
+            match self.body(up):
+                .FootnoteDefinition(_) => self.fp_pop(start)
+                _ => pass
+        self.footdefs[fold(label)] = 0
+        cow := self.alloc_cow(label)
+        _ := self.add(start, 0, .FootnoteDefinition(cow))
+        _ := self.push()
+        .Some(i)
+
+    fn parse_refdef_label(&self, start: usize) -> (usize, string)?:
+        self.scan_link_label_rest(start, self.len, .Refdef, self.is_in_table())
+
+    fn parse_refdef_total(&self, start: usize) -> (usize, string, LinkDef)?:
+        if scan_chb(&self.b, start, self.len, 91) == 0:
+            return .None
+        let .Some((i0, label)) = self.parse_refdef_label(start + 1) else:
+            return .None
+        let i = i0 + 1
+        if scan_chb(&self.b, start + i, self.len, 58) == 0:
+            return .None
+        i += 1
+        let .Some((bytecount, def)) = self.scan_refdef(start + i) else:
+            return .None
+        .Some((bytecount + i, label, def))
+
+    ## (offset after, newlines) of whitespace with at most one line break.
+    fn scan_refdef_space(&self, i0: usize) -> (usize, usize)?:
+        let i = i0
+        let newlines = 0
+        while true:
+            i += count_ws_no_nl(&self.b, i, self.len)
+            match scan_eol(&self.b, i, self.len):
+                .Some(eol) =>
+                    i += eol
+                    newlines += 1
+                    if newlines > 1:
+                        return .None
+                .None => break
+            let mut ls = self.line_start(i)
+            current := self.containers_match(&mut ls)
+            if !ls.scan_space(&self.b, 4):
+                suffix := i + ls.bytes_scanned()
+                if (
+                    self.scan_paragraph_interrupt(suffix, current)
+                    || scan_setext_heading(&self.b, suffix, self.len).is_some()
+                ):
+                    return .None
+            i += ls.bytes_scanned()
+        .Some((i, newlines))
+
+    fn scan_refdef_title(&self, base: usize) -> (usize, string)?:
+        if base >= self.len:
+            return .None
+        first := self.b[base]
+        closing := if first == 39:
+            39u8
+        else if first == 34:
+            34u8
+        else if first == 40:
+            41u8
+        else:
+            return .None
+        let count = 1
+        let linestart = 1
+        let linebuf: StringBuilder? = .None
+        let have_buf = false
+        buf := StringBuilder::new()
+        while base + count < self.len:
+            c := self.b[base + count]
+            if c == 40 && closing == 41:
+                return .None
+            if c == 10 || c == 13:
+                have_buf = true
+                buf.push(self.text.slice(base + linestart, base + count))
+                buf.push("\n")
+                count += 1
+                if c == 13 && base + count < self.len && self.b[base + count] == 10:
+                    count += 1
+                let mut ls = self.line_start(base + count)
+                current := self.containers_match(&mut ls)
+                if !ls.scan_space(&self.b, 4):
+                    suffix := base + count + ls.bytes_scanned()
+                    if (
+                        self.scan_paragraph_interrupt(suffix, current)
+                        || scan_setext_heading(&self.b, suffix, self.len).is_some()
+                    ):
+                        return .None
+                ls.scan_all_space(&self.b)
+                count += ls.bytes_scanned()
+                linestart = count
+                if scan_blank_line(&self.b, base + count, self.len).is_some():
+                    return .None
+            else if c == 92:
+                count += 1
+                if base + count < self.len:
+                    d := self.b[base + count]
+                    if d != 13 && d != 10:
+                        count += 1
+            else if c == closing:
+                if have_buf:
+                    buf.push(self.text.slice(base + linestart, base + count))
+                    return .Some((count + 1, buf.build()))
+                return .Some((count + 1, self.text.slice(base + linestart, base + count)))
+            else:
+                count += 1
+        _ := linebuf
+        .None
+
+    fn scan_refdef(&self, start: usize) -> (usize, LinkDef)?:
+        let .Some((i0, _)) = self.scan_refdef_space(start) else:
+            return .None
+        let i = i0
+        let .Some((dest_length, raw_dest)) = scan_link_dest(
+            self.text,
+            &self.b,
+            i,
+            self.len,
+            LINK_MAX_NESTED_PARENS,
+        ) else:
+            return .None
+        if dest_length == 0:
+            return .None
+        dest := unescape(raw_dest, self.is_in_table())
+        i += dest_length
+        let backup_len = i - start
+        let .Some((new_i, newlines0)) = self.scan_refdef_space(i) else:
+            return .Some((backup_len, LinkDef { dest: dest, title: .None }))
+        let newlines = newlines0
+        if i == self.len:
+            newlines += 1
+        if new_i == i && newlines == 0:
+            return .None
+        if newlines > 1:
+            return .Some((backup_len, LinkDef { dest: dest, title: .None }))
+        i = new_i
+        match self.scan_refdef_title(i):
+            .Some((title_length, title)) =>
+                i += title_length
+                if scan_blank_line(&self.b, i, self.len).is_some():
+                    return .Some(
+                        (
+                            i - start,
+                            LinkDef {
+                                dest: dest,
+                                title: .Some(unescape(title, self.is_in_table())),
+                            },
+                        ),
+                    )
+            .None => pass
+        if newlines > 0: .Some((backup_len, LinkDef { dest: dest, title: .None })) else: .None
+
+    # ---- interrupts ----
+
+    fn scan_paragraph_interrupt_no_table(&self, pos: usize, current_container: bool) -> bool:
+        b := &self.b
+        len := self.len
+        if scan_eol(b, pos, len).is_some():
+            return true
+        if scan_hrule(b, pos, len).is_ok():
+            return true
+        if scan_atx_heading(b, pos, len).is_some():
+            return true
+        if scan_code_fence(b, pos, len).is_some():
+            return true
+        if scan_blockquote_start(b, pos, len).is_some():
+            return true
+        match scan_listitem(b, pos, len):
+            .Some((ix, delim, index, _)) =>
+                if !current_container || self.is_in_table():
+                    return true
+                if (
+                    (delim == 42 || delim == 45 || delim == 43 || index == 1)
+                    && scan_blank_line(b, pos + ix, len).is_none()
+                ):
+                    return true
+            .None => pass
+        if pos < len && self.b[pos] == 60:
+            if (
+                get_html_end_tag(b, pos + 1, len).is_some()
+                || starts_html_block_type_6(b, pos + 1, len)
+            ):
+                return true
+        if pos < len && self.b[pos] == 58:
+            return true
+        if pos + 1 < len && self.b[pos] == 91 && self.b[pos + 1] == 94:
+            match self.scan_link_label_rest(pos + 2, len, .Refuse, self.is_in_table()):
+                .Some((n, _)) =>
+                    if pos + 2 + n < len && self.b[pos + 2 + n] == 58:
+                        return true
+                .None => pass
+        false
+
+    fn scan_paragraph_interrupt(&self, pos: usize, current_container: bool) -> bool:
+        if self.scan_paragraph_interrupt_no_table(pos, current_container):
+            return true
+        if !(pos < self.len && self.b[pos] == 124):
+            return false
+        let pipes = 0
+        let next_line_ix = 0
+        let bsesc = false
+        let last_pipe_ix = 0
+        let k = pos
+        while k < self.len:
+            byte := self.b[k]
+            if byte == 92:
+                bsesc = true
+                k += 1
+                continue
+            if byte == 124 && !bsesc:
+                pipes += 1
+                last_pipe_ix = k
+            else if byte == 13 || byte == 10:
+                next_line_ix = k + scan_eol(&self.b, k, self.len).unwrap_or(1)
+                break
+            bsesc = false
+            k += 1
+        if next_line_ix == 0:
+            return false
+        let mut ls = self.line_start(next_line_ix)
+        if self.scan_containers(&mut ls) != self.spine_len():
+            return false
+        table_head_ix := next_line_ix + ls.bytes_scanned()
+        let (head_bytes, alignment) = scan_table_head(&self.b, table_head_ix, self.len)
+        if head_bytes == 0:
+            return false
+        header_count := count_header_cols(&self.b, self.len, pipes, pos, last_pipe_ix)
+        alignment.len() == header_count
+
+    # ---- link labels ----
+
+    fn lb_handler(&self, mode: Lb, at: usize, end: usize) -> usize?:
+        match mode:
+            .Refuse => .None
+            .Containers =>
+                let mut ls = LineStart::new(at, end)
+                _ := self.scan_containers(&mut ls)
+                .Some(ls.bytes_scanned())
+            .Refdef =>
+                let mut ls = LineStart::new(at, end)
+                current := self.containers_match(&mut ls)
+                if ls.scan_space(&self.b, 4):
+                    return .Some(ls.bytes_scanned())
+                scanned := ls.bytes_scanned()
+                suffix := at + scanned
+                if (
+                    self.scan_paragraph_interrupt(suffix, current)
+                    || (current && scan_setext_heading(&self.b, suffix, self.len).is_some())
+                ):
+                    .None
+                else:
+                    .Some(scanned)
+
+    ## After the opening bracket at `start`: (bytes including `]`, label).
+    fn scan_link_label_rest(
+        &self,
+        start: usize,
+        end: usize,
+        mode: Lb,
+        in_table: bool,
+    ) -> (usize, string)?:
+        b := &self.b
+        let ix = 0
+        let only_white_space = true
+        let codepoints = 0
+        label := StringBuilder::new()
+        let mark = 0
+        while true:
+            if codepoints >= 1000:
+                return .None
+            if start + ix >= end:
+                return .None
+            c := b[start + ix]
+            if c == 91:
+                return .None
+            if c == 93:
+                break
+            if c == 124 && in_table && ix != 0 && b[start + ix - 1] == 92:
+                label.push(self.text.slice(start + mark, start + ix - 1))
+                label.push("|")
+                ix += 1
+                only_white_space = false
+                mark = ix
+            else if c == 92 && in_table && start + ix + 1 < end && b[start + ix + 1] == 124:
+                label.push(self.text.slice(start + mark, start + ix))
+                label.push("|")
+                ix += 2
+                codepoints += 1
+                only_white_space = false
+                mark = ix
+            else if c == 92 && start + ix + 1 >= end:
+                return .None
+            else if c == 92 && is_ascii_punctuation(b[start + ix + 1]):
+                ix += 2
+                codepoints += 2
+                only_white_space = false
+            else if is_ascii_whitespace(c):
+                let whitespaces = 0
+                let linebreaks = 0
+                ws_start := ix
+                while start + ix < end && is_ascii_whitespace(b[start + ix]):
+                    match scan_eol(b, start + ix, end):
+                        .Some(eol) =>
+                            linebreaks += 1
+                            if linebreaks > 1:
+                                return .None
+                            ix += eol
+                            found_skipped := self.lb_handler(mode, start + ix, end)
+                            if found_skipped.is_none():
+                                return .None
+                            skipped := found_skipped.unwrap()
+                            ix += skipped
+                            whitespaces += 2
+                        .None =>
+                            whitespaces += if b[start + ix] == 32: 1 else: 2
+                            ix += 1
+                if whitespaces > 1:
+                    label.push(self.text.slice(start + mark, start + ws_start))
+                    label.push(" ")
+                    mark = ix
+                    codepoints += ix - ws_start
+                else:
+                    codepoints += 1
+            else:
+                only_white_space = false
+                ix += 1
+                if (c & 0x80) != 0:
+                    codepoints += 1
+        if only_white_space:
+            return .None
+        label.push(self.text.slice(start + mark, start + ix))
+        .Some((ix + 1, trim_label(label.build())))
+
+    fn scan_link_label(&self, start: usize, end: usize) -> (usize, RefLabel)?:
+        if end - start < 2 || self.b[start] != 91:
+            return .None
+        in_table := self.is_in_table()
+        if self.b[start + 1] == 94 && !(start + 2 < end && self.b[start + 2] == 93):
+            match self.scan_link_label_rest(start + 2, end, .Containers, in_table):
+                .Some((n, label)) => return .Some((n + 2, .Footnote(label)))
+                .None => pass
+        let .Some((n, label)) = self.scan_link_label_rest(
+            start + 1,
+            end,
+            .Containers,
+            in_table,
+        ) else:
+            return .None
+        .Some((n + 1, .Link(label)))
+
+    # ---- HTML scanning ----
+
+    fn html_handler(&self, at: usize, end: usize) -> usize:
+        let mut ls = LineStart::new(at, end)
+        _ := self.scan_containers(&mut ls)
+        ls.bytes_scanned()
+
+    ## Assumes `b[base]` is `<`; returns (span bytes if any were skipped, offset after, relative).
+    fn scan_html_block_inner(&self, base: usize, end: usize, handler: bool) -> (List[u8], usize)?:
+        b := &self.b
+        let mut hb = HtmlBuf {}
+        close_tag := scan_chb(b, base + 1, end, 47)
+        let l = 0
+        while base + 1 + close_tag + l < end && is_ascii_alpha(b[base + 1 + close_tag + l]):
+            l += 1
+        if l == 0:
+            return .None
+        let i = 1 + close_tag + l
+        while base + i < end && (is_ascii_alphanumeric(b[base + i]) || b[base + i] == 45):
+            i += 1
+        if close_tag == 0:
+            while true:
+                old_i := i
+                while true:
+                    i += count_ws_no_nl(b, base + i, end)
+                    match scan_eol(b, base + i, end):
+                        .Some(eol) =>
+                            if eol == 0 || !handler:
+                                return .None
+                            i += eol
+                            skipped := self.html_handler(base + i, end)
+                            if skipped > 0:
+                                hb.buffer.extend(b.slice(base + hb.last, base + i))
+                                i += skipped
+                                hb.last = i
+                        .None => break
+                if base + i < end && (b[base + i] == 47 || b[base + i] == 62):
+                    break
+                if old_i == i:
+                    return .None
+                found_next := self.scan_attribute(base, end, i, handler, &mut hb)
+                if found_next.is_none():
+                    return .None
+                next := found_next.unwrap()
+                i = next
+        i += count_ws_no_nl(b, base + i, end)
+        if close_tag == 0:
+            i += scan_chb(b, base + i, end, 47)
+        if scan_chb(b, base + i, end, 62) == 0:
+            return .None
+        i += 1
+        if !hb.buffer.is_empty():
+            hb.buffer.extend(b.slice(base + hb.last, base + i))
+        .Some((hb.buffer, i))
+
+    fn scan_attribute(
+        &self,
+        base: usize,
+        end: usize,
+        ix0: usize,
+        handler: bool,
+        hb: &mut HtmlBuf,
+    ) -> usize?:
+        b := &self.b
+        let ix = ix0
+        if base + ix >= end:
+            return .None
+        first := b[base + ix]
+        if !(is_ascii_alpha(first) || first == 95 || first == 58):
+            return .None
+        ix += 1
+        while base + ix < end:
+            c := b[base + ix]
+            if is_ascii_alphanumeric(c) || c == 95 || c == 46 || c == 58 || c == 45:
+                ix += 1
+            else:
+                break
+        after := ix
+        let .Some(ws_end) = self.scan_ws_no_buffer(base, end, ix, handler) else:
+            return .None
+        ix = ws_end
+        if scan_chb(b, base + ix, end, 61) == 1:
+            found_i2 := self.scan_ws(base, end, after, handler, hb)
+            if found_i2.is_none():
+                return .None
+            i2 := found_i2.unwrap()
+            ix = i2 + 1
+            found_i3 := self.scan_ws(base, end, ix, handler, hb)
+            if found_i3.is_none():
+                return .None
+            i3 := found_i3.unwrap()
+            found_i4 := self.scan_attribute_value(base, end, i3, handler, hb)
+            if found_i4.is_none():
+                return .None
+            i4 := found_i4.unwrap()
+            return .Some(i4)
+        .Some(after)
+
+    fn scan_ws(
+        &self,
+        base: usize,
+        end: usize,
+        i0: usize,
+        handler: bool,
+        hb: &mut HtmlBuf,
+    ) -> usize?:
+        b := &self.b
+        let i = i0
+        while base + i < end:
+            if !is_ascii_whitespace(b[base + i]):
+                return .Some(i)
+            match scan_eol(b, base + i, end):
+                .Some(eol) =>
+                    if !handler:
+                        return .None
+                    i += eol
+                    skipped := self.html_handler(base + i, end)
+                    if skipped > 0:
+                        hb.buffer.extend(b.slice(base + hb.last, base + i))
+                        hb.last = i + skipped
+                    i += skipped
+                .None => i += 1
+        .Some(i)
+
+    fn scan_ws_no_buffer(&self, base: usize, end: usize, i0: usize, handler: bool) -> usize?:
+        b := &self.b
+        let i = i0
+        while base + i < end:
+            if !is_ascii_whitespace(b[base + i]):
+                return .Some(i)
+            match scan_eol(b, base + i, end):
+                .Some(eol) =>
+                    if !handler:
+                        return .None
+                    i += eol
+                    i += self.html_handler(base + i, end)
+                .None => i += 1
+        .Some(i)
+
+    fn scan_attribute_value(
+        &self,
+        base: usize,
+        end: usize,
+        i0: usize,
+        handler: bool,
+        hb: &mut HtmlBuf,
+    ) -> usize?:
+        b := &self.b
+        let i = i0
+        if base + i >= end:
+            return .None
+        q := b[base + i]
+        if q == 34 || q == 39:
+            i += 1
+            while base + i < end:
+                if b[base + i] == q:
+                    return .Some(i + 1)
+                match scan_eol(b, base + i, end):
+                    .Some(eol) =>
+                        if !handler:
+                            return .None
+                        i += eol
+                        skipped := self.html_handler(base + i, end)
+                        if skipped > 0:
+                            hb.buffer.extend(b.slice(base + hb.last, base + i))
+                            hb.last = i + skipped
+                        i += skipped
+                    .None => i += 1
+            return .None
+        if q == 32 || q == 61 || q == 62 || q == 60 || q == 96 || q == 10 || q == 13:
+            return .None
+        while base + i < end:
+            c := b[base + i]
+            if (
+                c == 39
+                || c == 34
+                || c == 32
+                || c == 61
+                || c == 62
+                || c == 60
+                || c == 96
+                || c == 10
+                || c == 13
+            ):
+                break
+            i += 1
+        .Some(i)
+
+    fn scan_html_type_7(&self, ix: usize) -> usize?:
+        let .Some((_, i)) = self.scan_html_block_inner(ix, self.len, false) else:
+            return .None
+        let .Some(_) = scan_blank_line(&self.b, ix + i, self.len) else:
+            return .None
+        .Some(i)
+
+    # ---- inline passes ----
+
+    fn handle_inline(&mut self) -> void:
+        self.handle_inline_pass1()
+        self.handle_emphasis_and_hard_break()
+
+    fn scan_nodes_to_ix(&self, node0: usize, ix: usize) -> usize:
+        let node = node0
+        while node != 0 && self.nodes[node].item.end <= ix:
+            node = self.nodes[node].next
+        node
+
+    fn link_stack_pop(&mut self) -> LinkEl?:
+        el := self.link_stack.pop()
+        if self.link_disabled_ix > self.link_stack.len():
+            self.link_disabled_ix = self.link_stack.len()
+        el
+
+    fn link_stack_clear(&mut self) -> void:
+        self.link_stack.clear()
+        self.link_disabled_ix = 0
+
+    fn disable_all_links(&mut self) -> void:
+        for k in self.link_disabled_ix..self.link_stack.len():
+            if self.link_stack[k].ty == .Link:
+                self.link_stack[k].ty = .Disabled
+        self.link_disabled_ix = self.link_stack.len()
+
+    fn code_delims_clear(&mut self) -> void:
+        self.code_q.clear()
+        self.code_head.clear()
+        self.code_seen_first = false
+
+    fn code_delims_insert(&mut self, count: usize, ix: usize) -> void:
+        if self.code_seen_first:
+            self.code_q.get_or_insert(count, []).push(ix)
+            if !self.code_head.contains_key(count):
+                self.code_head[count] = 0
+        else:
+            self.code_seen_first = true
+
+    fn code_delims_find(&mut self, open_ix: usize, count: usize) -> usize:
+        let .Some(q) = self.code_q.get(count) else:
+            return 0
+        let head = self.code_head.get(count).unwrap_or(0)
+        while head < q.len():
+            ix := q[head]
+            head += 1
+            if ix > open_ix:
+                self.code_head[count] = head
+                return ix
+        self.code_head[count] = head
+        0
+
+    fn math_delims_clear(&mut self) -> void:
+        self.math_q.clear()
+        self.math_head.clear()
+
+    fn math_delims_insert(&mut self, display: bool, brace: u8, ix: usize, can_close: bool) -> void:
+        self.math_q.get_or_insert(brace, []).push((ix, can_close, display))
+        if !self.math_head.contains_key(brace):
+            self.math_head[brace] = 0
+
+    fn math_delims_find(&mut self, open_ix: usize, is_display: bool, brace: u8) -> usize:
+        if !self.math_q.contains_key(brace):
+            return 0
+        let head = self.math_head.get(brace).unwrap_or(0)
+        while head < self.math_q[brace].len():
+            entry := self.math_q[brace][head]
+            head += 1
+            let (ix, can_close0, delim_display) = entry
+            if ix <= open_ix || (is_display && self.nodes[open_ix].next == ix):
+                continue
+            can_close := can_close0 && self.nodes[open_ix].item.end != self.nodes[ix].item.start
+            if (!is_display && can_close) || (is_display && delim_display):
+                self.math_head[brace] = head
+                return ix
+            head -= 1
+            self.math_q[brace][head] = (ix, can_close, delim_display)
+            break
+        self.math_head[brace] = head
+        0
+
+    fn fetch_link(&mut self, label: string, link_type: LinkType) -> (LinkType, string, string)?:
+        if self.link_ref_expansion_limit == 0:
+            return .None
+        let .Some(def) = self.refdefs.get(fold(label)) else:
+            return .None
+        title := def.title.unwrap_or("")
+        url := def.dest
+        used := url.len() + title.len()
+        self.link_ref_expansion_limit = if used > self.link_ref_expansion_limit:
+            0
+        else:
+            self.link_ref_expansion_limit - used
+        .Some((link_type, url, title))
+
+    fn scan_reference(&self, block_end: usize, cur: usize) -> RefScan:
+        if cur == 0:
+            return .Failed
+        start := self.nodes[cur].item.start
+        if start + 1 < block_end && self.b[start] == 91 && self.b[start + 1] == 93:
+            closing := self.nodes[cur].next
+            if closing == 0:
+                return .Failed
+            return .Collapsed(self.nodes[closing].next)
+        match self.scan_link_label(start, block_end):
+            .Some((ix, .Link(label))) => .LinkLabel(label, start + ix)
+            .Some((_, .Footnote(_))) => .UnexpectedFootnote
+            .None => .Failed
+
+    fn handle_inline_pass1(&mut self) -> void:
+        let cur = self.cur
+        let prev = 0
+        block_end := self.nodes[self.peek_up()].item.end
+        while cur != 0:
+            let cur_ix = cur
+            match self.body(cur_ix):
+                .MaybeHtml =>
+                    next := self.nodes[cur_ix].next
+                    autolink := if next != 0:
+                        scan_autolink(self.text, &self.b, self.nodes[next].item.start, block_end)
+                    else:
+                        .None
+                    match autolink:
+                        .Some((ix, uri, is_email)) =>
+                            node := self.scan_nodes_to_ix(next, ix)
+                            text_node := self.create_node(
+                                Item {
+                                    start: self.nodes[cur_ix].item.start + 1,
+                                    end: ix - 1,
+                                    body: .Text(false),
+                                },
+                            )
+                            link_type := if is_email: LinkType.Email else: LinkType.Autolink
+                            link_ix := self.alloc_link(link_type, uri, "", "")
+                            self.set_body(cur_ix, .Link(link_ix))
+                            self.nodes[cur_ix].item.end = ix
+                            self.nodes[cur_ix].next = node
+                            self.nodes[cur_ix].child = text_node
+                            prev = cur
+                            cur = node
+                            if node != 0 && self.nodes[node].item.start < ix:
+                                self.nodes[node].item.start = ix
+                            continue
+                        .None => pass
+                    inline_html := if next != 0:
+                        self.scan_inline_html(block_end, self.nodes[next].item.start)
+                    else:
+                        .None
+                    match inline_html:
+                        .Some((span, ix)) =>
+                            node := self.scan_nodes_to_ix(next, ix)
+                            if !span.is_empty():
+                                cow := self.alloc_cow(string::from_utf8(span).unwrap_or(""))
+                                self.set_body(cur_ix, .OwnedInlineHtml(cow))
+                            else:
+                                self.set_body(cur_ix, .InlineHtml)
+                            self.nodes[cur_ix].item.end = ix
+                            self.nodes[cur_ix].next = node
+                            prev = cur
+                            cur = node
+                            if node != 0 && self.nodes[node].item.start < ix:
+                                self.nodes[node].item.start = ix
+                            continue
+                        .None => pass
+                    self.set_body(cur_ix, .Text(false))
+                .MaybeMath(can_open, _, brace) =>
+                    if !can_open:
+                        self.set_body(cur_ix, .Text(false))
+                        prev = cur
+                        cur = self.nodes[cur_ix].next
+                        continue
+                    next := self.nodes[cur_ix].next
+                    is_display := next != 0 && is_maybe_math(&self.body(next))
+                    let result = 0
+                    if !self.math_q.is_empty():
+                        result = self.math_delims_find(cur_ix, is_display, brace)
+                    else:
+                        let scan = next
+                        if is_display:
+                            scan = self.nodes[scan].next
+                        let invalid = false
+                        while scan != 0:
+                            match self.body(scan):
+                                .MaybeMath(_, can_close, delim_brace) =>
+                                    after := self.nodes[scan].next
+                                    delim_display := after != 0 && is_maybe_math(&self.body(after))
+                                    if !invalid && delim_brace == brace:
+                                        if (
+                                            (!is_display && can_close)
+                                            || (is_display && delim_display)
+                                        ):
+                                            self.math_delims_clear()
+                                            break
+                                        invalid = true
+                                    self.math_delims_insert(
+                                        delim_display,
+                                        delim_brace,
+                                        scan,
+                                        can_close,
+                                    )
+                                _ => pass
+                            if is_block(&self.body(scan)):
+                                scan = 0
+                                break
+                            scan = self.nodes[scan].next
+                        result = scan
+                    if result != 0:
+                        self.make_math_span(cur_ix, result)
+                    else:
+                        self.set_body(cur_ix, .Text(false))
+                .MaybeCode(search_count0, preceded) =>
+                    let search_count = search_count0
+                    if preceded:
+                        search_count -= 1
+                        if search_count == 0:
+                            self.set_body(cur_ix, .Text(false))
+                            prev = cur
+                            cur = self.nodes[cur_ix].next
+                            continue
+                    if !self.code_q.is_empty():
+                        scan_ix := self.code_delims_find(cur_ix, search_count)
+                        if scan_ix != 0:
+                            self.make_code_span(cur_ix, scan_ix, preceded)
+                        else:
+                            self.set_body(cur_ix, .Text(false))
+                    else:
+                        let scan = if search_count > 0: self.nodes[cur_ix].next else: 0
+                        while scan != 0:
+                            match self.body(scan):
+                                .MaybeCode(delim_count, _) =>
+                                    if search_count == delim_count:
+                                        self.make_code_span(cur_ix, scan, preceded)
+                                        self.code_delims_clear()
+                                        break
+                                    self.code_delims_insert(delim_count, scan)
+                                _ => pass
+                            if is_block(&self.body(scan)):
+                                scan = 0
+                                break
+                            scan = self.nodes[scan].next
+                        if scan == 0:
+                            self.set_body(cur_ix, .Text(false))
+                .MaybeLinkOpen =>
+                    self.set_body(cur_ix, .Text(false))
+                    self.link_stack.push(LinkEl { node: cur_ix, ty: .Link })
+                .MaybeImage =>
+                    self.set_body(cur_ix, .Text(false))
+                    self.link_stack.push(LinkEl { node: cur_ix, ty: .Image })
+                .MaybeLinkClose(could_be_ref) =>
+                    self.set_body(cur_ix, .Text(false))
+                    match self.link_stack_pop():
+                        .Some(tos) =>
+                            if tos.ty == .Disabled:
+                                continue
+                            next := self.nodes[cur_ix].next
+                            match self.scan_inline_link(
+                                block_end,
+                                self.nodes[cur_ix].item.end,
+                                next,
+                            ):
+                                .Some((next_ix, url, title)) =>
+                                    next_node := self.scan_nodes_to_ix(next, next_ix)
+                                    if prev != 0:
+                                        self.nodes[prev].next = 0
+                                    cur = tos.node
+                                    cur_ix = tos.node
+                                    link_ix := self.alloc_link(.Inline, url, title, "")
+                                    self.set_body(
+                                        cur_ix,
+                                        if tos.ty == .Image:
+                                            Body.Image(link_ix)
+                                        else:
+                                            Body.Link(link_ix)
+                                    )
+                                    self.nodes[cur_ix].child = self.nodes[cur_ix].next
+                                    self.nodes[cur_ix].next = next_node
+                                    self.nodes[cur_ix].item.end = next_ix
+                                    if next_node != 0 && self.nodes[next_node].item.start < next_ix:
+                                        self.nodes[next_node].item.start = next_ix
+                                    if tos.ty == .Link:
+                                        self.disable_all_links()
+                                .None =>
+                                    scan_result := self.scan_reference(block_end, next)
+                                    let node_after_link = 0
+                                    let link_type = LinkType.Shortcut
+                                    let label: (RefLabel, usize)? = .None
+                                    match scan_result:
+                                        .LinkLabel(l, end_ix) =>
+                                            close_node := self.scan_nodes_to_ix(next, end_ix - 1)
+                                            if close_node == 0:
+                                                continue
+                                            self.set_body(close_node, .MaybeLinkClose(false))
+                                            node_after_link = self.nodes[close_node].next
+                                            link_type = .Reference
+                                            label = .Some((.Link(l), end_ix))
+                                        .Collapsed(next_node) =>
+                                            if !could_be_ref:
+                                                continue
+                                            node_after_link = next_node
+                                            link_type = .Collapsed
+                                        _ =>
+                                            if !could_be_ref:
+                                                continue
+                                            node_after_link = next
+                                            link_type = .Shortcut
+                                    if label.is_none():
+                                        label_start := self.nodes[tos.node].item.end - 1
+                                        label_end := self.nodes[cur_ix].item.end
+                                        match self.scan_link_label(label_start, label_end):
+                                            .Some((n, l)) =>
+                                                if label_start + n == label_end:
+                                                    label = .Some((l, label_start + n))
+                                            .None => pass
+                                    id := match label:
+                                        .Some((.Link(l), _)) => l
+                                        .Some((.Footnote(l), _)) => l
+                                        .None => ""
+                                    match label:
+                                        .Some((.Footnote(l), end)) =>
+                                            footref := self.alloc_cow(l)
+                                            key := fold(l)
+                                            if self.footdefs.contains_key(key):
+                                                self.footdefs[key] += 1
+                                            let footnote_ix = tos.node
+                                            if tos.ty == .Image:
+                                                self.nodes[tos.node].next = cur_ix
+                                                self.nodes[tos.node].child = 0
+                                                self.set_body(tos.node, .SynthesizeChar("!"))
+                                                self.nodes[cur_ix].item.start = (
+                                                    self.nodes[tos.node].item.start
+                                                    + 1
+                                                )
+                                                self.nodes[tos.node].item.end = (
+                                                    self.nodes[tos.node].item.start
+                                                    + 1
+                                                )
+                                                footnote_ix = cur_ix
+                                            self.nodes[footnote_ix].next = next
+                                            self.nodes[footnote_ix].child = 0
+                                            self.set_body(footnote_ix, .FootnoteReference(footref))
+                                            self.nodes[footnote_ix].item.end = end
+                                            prev = footnote_ix
+                                            cur = next
+                                            self.link_stack_clear()
+                                            continue
+                                        .Some((.Link(link_label), end)) =>
+                                            match self.fetch_link(link_label, link_type):
+                                                .Some((def_type, url, title)) =>
+                                                    link_ix := self.alloc_link(
+                                                        def_type,
+                                                        url,
+                                                        title,
+                                                        id,
+                                                    )
+                                                    self.set_body(
+                                                        tos.node,
+                                                        if tos.ty == .Image:
+                                                            Body.Image(link_ix)
+                                                        else:
+                                                            Body.Link(link_ix)
+                                                    )
+                                                    label_node := self.nodes[tos.node].next
+                                                    self.nodes[tos.node].next = node_after_link
+                                                    if label_node != cur_ix:
+                                                        self.nodes[tos.node].child = label_node
+                                                        if prev != 0:
+                                                            self.nodes[prev].next = 0
+                                                    self.nodes[tos.node].item.end = end
+                                                    cur = tos.node
+                                                    cur_ix = tos.node
+                                                    if tos.ty == .Link:
+                                                        self.disable_all_links()
+                                                .None => pass
+                                        .None => pass
+                        .None => pass
+                _ =>
+                    if cur != 0 && is_block(&self.body(cur)):
+                        self.link_stack_clear()
+            prev = cur
+            cur = self.nodes[cur_ix].next
+        self.link_stack_clear()
+        self.code_delims_clear()
+        self.math_delims_clear()
+
+    fn scan_inline_html(&mut self, block_end: usize, ix: usize) -> (List[u8], usize)?:
+        if ix >= block_end:
+            return .None
+        c := self.b[ix]
+        if c == 33:
+            let mut guard = self.html_guard
+            r := scan_inline_html_comment(&self.b, ix + 1, block_end, &mut guard)
+            self.html_guard = guard
+            return r.map(fn(end): ([], end))
+        if c == 63:
+            let mut guard = self.html_guard
+            r := scan_inline_html_processing(&self.b, ix + 1, block_end, &mut guard)
+            self.html_guard = guard
+            return r.map(fn(end): ([], end))
+        let .Some((span, i)) = self.scan_html_block_inner(ix - 1, block_end, true) else:
+            return .None
+        .Some((span, i + ix - 1))
+
+    fn scan_separator(&self, block_end: usize, ix0: usize) -> usize:
+        let ix = ix0
+        ix += count_ws_no_nl(&self.b, ix, block_end)
+        match scan_eol(&self.b, ix, block_end):
+            .Some(bl) =>
+                ix += bl
+                let mut ls = LineStart::new(ix, block_end)
+                _ := self.scan_containers(&mut ls)
+                ix += ls.bytes_scanned()
+            .None => pass
+        ix += count_ws_no_nl(&self.b, ix, block_end)
+        ix
+
+    fn scan_inline_link(
+        &self,
+        block_end: usize,
+        ix0: usize,
+        node: usize,
+    ) -> (usize, string, string)?:
+        let ix = ix0
+        if scan_chb(&self.b, ix, block_end, 40) == 0:
+            return .None
+        ix += 1
+        ix = self.scan_separator(block_end, ix)
+        let .Some((dest_length, raw_dest)) = scan_link_dest(
+            self.text,
+            &self.b,
+            ix,
+            block_end,
+            LINK_MAX_NESTED_PARENS,
+        ) else:
+            return .None
+        dest := unescape(raw_dest, self.is_in_table())
+        ix += dest_length
+        ix = self.scan_separator(block_end, ix)
+        let title = ""
+        match self.scan_link_title(block_end, ix, node):
+            .Some((n, t)) =>
+                ix += n
+                ix = self.scan_separator(block_end, ix)
+                title = t
+            .None => pass
+        if scan_chb(&self.b, ix, block_end, 41) == 0:
+            return .None
+        ix += 1
+        .Some((ix, dest, title))
+
+    fn scan_link_title(&self, block_end: usize, start_ix: usize, node: usize) -> (usize, string)?:
+        b := &self.b
+        if start_ix >= block_end:
+            return .None
+        open := b[start_ix]
+        if !(open == 39 || open == 34 || open == 40):
+            return .None
+        close := if open == 40: 41u8 else: open
+        title := StringBuilder::new()
+        let mark = start_ix + 1
+        let i = start_ix + 1
+        in_table := self.is_in_table()
+        while i < block_end:
+            c := b[i]
+            if c == close:
+                title.push(self.text.slice(mark, i))
+                return .Some((i - start_ix + 1, title.build()))
+            if c == open:
+                return .None
+            if c == 10 || c == 13:
+                node_ix := self.scan_nodes_to_ix(node, i + 1)
+                if node_ix != 0 && self.nodes[node_ix].item.start > i:
+                    title.push(self.text.slice(mark, i))
+                    title.push("\n")
+                    i = self.nodes[node_ix].item.start
+                    mark = i
+                    continue
+            if c == 38:
+                match scan_entity(b, i, block_end):
+                    (n, .Some(value)) =>
+                        title.push(self.text.slice(mark, i))
+                        title.push(value)
+                        i += n
+                        mark = i
+                        continue
+                    _ => pass
+            if in_table && c == 92 && i + 2 < block_end && b[i + 1] == 92 && b[i + 2] == 124:
+                title.push(self.text.slice(mark, i))
+                i += 2
+                mark = i
+            if c == 92 && i + 1 < block_end && is_ascii_punctuation(b[i + 1]):
+                title.push(self.text.slice(mark, i))
+                i += 1
+                mark = i
+            i += 1
+        .None
+
+    fn make_math_span(&mut self, open: usize, close0: usize) -> void:
+        let close = close0
+        open_next := self.nodes[open].next
+        start_is_display := (
+            open_next != 0
+            && open_next != close
+            && is_maybe_math(&self.body(open_next))
+        )
+        close_next := self.nodes[close].next
+        end_is_display := close_next != 0 && is_maybe_math(&self.body(close_next))
+        is_display := start_is_display && end_is_display
+        if is_display:
+            close = self.nodes[close].next
+            self.nodes[open].next = close
+            self.nodes[open].item.end += 1
+            self.nodes[close].item.start -= 1
+        else:
+            if self.nodes[open].item.end == self.nodes[close].item.start:
+                self.set_body(open, .Text(false))
+                return
+            self.nodes[open].next = close
+        span_start := self.nodes[open].item.end
+        span_end := self.nodes[close].item.start
+        buf := StringBuilder::new()
+        let used = false
+        let start_ix = span_start
+        let ix = span_start
+        in_table := self.is_in_table()
+        while ix < span_end:
+            c := self.b[ix]
+            if c == 13 || c == 10:
+                ix += 1
+                used = true
+                buf.push(self.text.slice(start_ix, ix))
+                let mut ls = self.line_start(ix)
+                _ := self.scan_containers(&mut ls)
+                ix += ls.bytes_scanned()
+                start_ix = ix
+            else if c == 92 && ix + 1 < self.len && self.b[ix + 1] == 124 && in_table:
+                used = true
+                buf.push(self.text.slice(start_ix, ix))
+                buf.push("|")
+                ix += 2
+                start_ix = ix
+            else:
+                ix += 1
+        cow_text := if used:
+            buf.push(self.text.slice(start_ix, span_end))
+            buf.build()
+        else:
+            self.text.slice(span_start, span_end)
+        cow := self.alloc_cow(cow_text)
+        self.set_body(open, .Math(cow, is_display))
+        self.nodes[open].item.end = self.nodes[close].item.end
+        self.nodes[open].next = self.nodes[close].next
+
+    fn make_code_span(&mut self, open: usize, close: usize, preceding_backslash: bool) -> void:
+        span_start := self.nodes[open].item.end
+        span_end := self.nodes[close].item.start
+        buf := StringBuilder::new()
+        let used = false
+        let start_ix = span_start
+        let ix = span_start
+        in_table := self.is_in_table()
+        while ix < span_end:
+            c := self.b[ix]
+            if c == 13 || c == 10:
+                used = true
+                buf.push(self.text.slice(start_ix, ix))
+                buf.push(" ")
+                ix += 1
+                let mut ls = self.line_start(ix)
+                _ := self.scan_containers(&mut ls)
+                ix += ls.bytes_scanned()
+                start_ix = ix
+            else if c == 92 && ix + 1 < self.len && self.b[ix + 1] == 124 && in_table:
+                used = true
+                buf.push(self.text.slice(start_ix, ix))
+                buf.push("|")
+                ix += 2
+                start_ix = ix
+            else:
+                ix += 1
+        s := if used:
+            buf.push(self.text.slice(start_ix, span_end))
+            buf.build()
+        else:
+            self.text.slice(span_start, span_end)
+        opening := s.starts_with(" ")
+        closing := s.ends_with(" ")
+        all_spaces := s.bytes().all(fn(c): c == 32)
+        code := if !all_spaces && opening && closing:
+            s.slice(1, if s.len() >= 2: s.len() - 1 else: 1)
+        else:
+            s
+        cow := self.alloc_cow(code)
+        if preceding_backslash:
+            self.set_body(open, .Text(true))
+            self.nodes[open].item.end = self.nodes[open].item.start + 1
+            self.nodes[open].next = close
+            self.set_body(close, .Code(cow))
+            self.nodes[close].item.start = self.nodes[open].item.start + 1
+        else:
+            self.set_body(open, .Code(cow))
+            self.nodes[open].item.end = self.nodes[close].item.end
+            self.nodes[open].next = self.nodes[close].next
+
+    # ---- emphasis ----
+
+    fn get_lowerbound(&self, c: u8, count: usize, both: bool) -> usize:
+        if c == 95:
+            mod3 := self.lower_bounds[6 + count % 3]
+            if both: mod3 else: min_usize(mod3, self.lower_bounds[0])
+        else if c == 42:
+            mod3 := self.lower_bounds[2 + count % 3]
+            if both: mod3 else: min_usize(mod3, self.lower_bounds[1])
+        else:
+            self.lower_bounds[5]
+
+    fn set_lowerbound(&mut self, c: u8, count: usize, both: bool, bound: usize) -> void:
+        if c == 95:
+            if both:
+                self.lower_bounds[6 + count % 3] = bound
+            else:
+                self.lower_bounds[0] = bound
+        else if c == 42:
+            self.lower_bounds[2 + count % 3] = bound
+            if !both:
+                self.lower_bounds[1] = bound
+        else:
+            self.lower_bounds[5] = bound
+
+    fn inline_truncate(&mut self, bound: usize) -> void:
+        self.inline_stack.truncate(bound)
+        for k in 0..9:
+            if self.lower_bounds[k] > bound:
+                self.lower_bounds[k] = bound
+
+    fn inline_push(&mut self, el: InlineEl) -> void:
+        if el.c == 126:
+            if self.lower_bounds[5] > self.inline_stack.len():
+                self.lower_bounds[5] = self.inline_stack.len()
+        self.inline_stack.push(el)
+
+    fn inline_pop_all(&mut self) -> void:
+        for el in self.inline_stack:
+            for k in 0..el.count:
+                self.set_body(el.start + k, .Text(false))
+        self.inline_stack.clear()
+        for k in 0..9:
+            self.lower_bounds[k] = 0
+
+    fn inline_find_match(&mut self, c: u8, run_length: usize, both: bool) -> InlineEl?:
+        lowerbound := min_usize(self.inline_stack.len(), self.get_lowerbound(c, run_length, both))
+        let found = false
+        let matching = 0
+        let k = self.inline_stack.len()
+        while k > lowerbound:
+            k -= 1
+            el := self.inline_stack[k]
+            if c == 126 && run_length != el.run_length:
+                continue
+            if (
+                el.c == c
+                && (
+                    (!both && !el.both)
+                    || (run_length + el.run_length) % 3 != 0
+                    || run_length % 3 == 0
+                )
+            ):
+                found = true
+                matching = k
+                break
+        if found:
+            matching_el := self.inline_stack[matching]
+            for j in (matching + 1)..self.inline_stack.len():
+                el := self.inline_stack[j]
+                for i in 0..el.count:
+                    self.set_body(el.start + i, .Text(false))
+            self.inline_truncate(matching)
+            return .Some(matching_el)
+        self.set_lowerbound(c, run_length, both, self.inline_stack.len())
+        .None
+
+    fn handle_emphasis_and_hard_break(&mut self) -> void:
+        let prev = 0
+        let cur = self.cur
+        let single_quote_open = 0
+        let double_quote_open = false
+        while cur != 0:
+            let cur_ix = cur
+            match self.body(cur_ix):
+                .MaybeEmphasis(count0, can_open, can_close) =>
+                    let count = count0
+                    run_length := count
+                    c := self.b[self.nodes[cur_ix].item.start]
+                    both := can_open && can_close
+                    if can_close:
+                        while true:
+                            found := self.inline_find_match(c, run_length, both)
+                            if found.is_none():
+                                break
+                            el := found.unwrap()
+                            if prev != 0:
+                                self.nodes[prev].next = 0
+                            match_count := min_usize(count, el.count)
+                            let end = cur_ix - 1
+                            let start = el.start + el.count
+                            while start > el.start + el.count - match_count:
+                                inc := if start > el.start + el.count - match_count + 1: 2 else: 1
+                                ty := if c == 126:
+                                    Body.Strikethrough
+                                else if inc == 2:
+                                    Body.Strong
+                                else:
+                                    Body.Emphasis
+                                root := start - inc
+                                end = end + inc
+                                self.set_body(root, ty)
+                                self.nodes[root].item.end = self.nodes[end].item.end
+                                self.nodes[root].child = start
+                                self.nodes[root].next = 0
+                                start = root
+                            prev_ix := el.start + el.count - match_count
+                            prev = prev_ix
+                            cur = self.nodes[cur_ix + match_count - 1].next
+                            self.nodes[prev_ix].next = cur
+                            if el.count > match_count:
+                                self.inline_push(
+                                    InlineEl {
+                                        start: el.start,
+                                        count: el.count - match_count,
+                                        run_length: el.run_length,
+                                        c: el.c,
+                                        both: el.both,
+                                    },
+                                )
+                            count -= match_count
+                            if count > 0:
+                                cur_ix = cur
+                            else:
+                                break
+                    if count > 0:
+                        if can_open:
+                            self.inline_push(
+                                InlineEl {
+                                    start: cur_ix,
+                                    run_length: run_length,
+                                    count: count,
+                                    c: c,
+                                    both: both,
+                                },
+                            )
+                        else:
+                            for i in 0..count:
+                                self.set_body(cur_ix + i, .Text(false))
+                        prev_ix := cur_ix + count - 1
+                        prev = prev_ix
+                        cur = self.nodes[prev_ix].next
+                .MaybeSmartQuote(q, can_open, can_close) =>
+                    if q == 39:
+                        if single_quote_open != 0 && can_close:
+                            self.set_body(single_quote_open, .SynthesizeChar("‘"))
+                            single_quote_open = 0
+                        else if can_open:
+                            single_quote_open = cur_ix
+                        self.set_body(cur_ix, .SynthesizeChar("’"))
+                    else:
+                        if can_close && double_quote_open:
+                            double_quote_open = false
+                            self.set_body(cur_ix, .SynthesizeChar("”"))
+                        else:
+                            if can_open && !double_quote_open:
+                                double_quote_open = true
+                            self.set_body(cur_ix, .SynthesizeChar("“"))
+                    prev = cur
+                    cur = self.nodes[cur_ix].next
+                .HardBreak(true) =>
+                    if self.nodes[cur_ix].next == 0:
+                        self.set_body(cur_ix, .SynthesizeChar("\\"))
+                    prev = cur
+                    cur = self.nodes[cur_ix].next
+                _ =>
+                    prev = cur
+                    if is_block(&self.body(cur)):
+                        self.inline_pop_all()
+                    cur = self.nodes[cur_ix].next
+        self.inline_pop_all()
+
+    # ---- events ----
+
+    fn tag_end(&self, body: Body) -> TagEnd:
+        match body:
+            .Paragraph => .Paragraph
+            .Emphasis => .Emphasis
+            .Strong => .Strong
+            .Strikethrough => .Strikethrough
+            .Link(_) => .Link
+            .Image(_) => .Image
+            .Heading(level, _) => .Heading(u8(level))
+            .IndentCodeBlock => .CodeBlock
+            .FencedCodeBlock(_) => .CodeBlock
+            .BlockQuote(kind) => .BlockQuote(kind)
+            .HtmlBlock => .HtmlBlock
+            .List(_, c, _) => .List(c == 46 || c == 41)
+            .ListItem(_) => .Item
+            .TableHead => .TableHead
+            .TableCell => .TableCell
+            .TableRow => .TableRow
+            .Table(_) => .Table
+            .FootnoteDefinition(_) => .FootnoteDefinition
+            .DefinitionList(_) => .DefinitionList
+            .DefinitionListTitle => .DefinitionListTitle
+            .DefinitionListDefinition(_) => .DefinitionListDefinition
+            _ => .Paragraph
+
+    fn item_event(&self, item: Item) -> Event:
+        match item.body:
+            .Text(_) => .Text(self.text.slice(item.start, item.end))
+            .Code(cow) => .Code(self.cows[cow])
+            .SynthesizeText(cow) => .Text(self.cows[cow])
+            .SynthesizeChar(text) => .Text(text)
+            .HtmlBlock => .Start(.HtmlBlock)
+            .Html => .Html(self.text.slice(item.start, item.end))
+            .InlineHtml => .InlineHtml(self.text.slice(item.start, item.end))
+            .OwnedInlineHtml(cow) => .InlineHtml(self.cows[cow])
+            .SoftBreak => .SoftBreak
+            .HardBreak(_) => .HardBreak
+            .FootnoteReference(cow) => .FootnoteReference(self.cows[cow])
+            .TaskListMarker(checked) => .TaskListMarker(checked)
+            .Rule => .Rule
+            .Paragraph => .Start(.Paragraph)
+            .Emphasis => .Start(.Emphasis)
+            .Strong => .Start(.Strong)
+            .Strikethrough => .Start(.Strikethrough)
+            .Link(ix) =>
+                l := self.links[ix]
+                .Start(.Link(l.link_type, l.dest, l.title, l.id))
+            .Image(ix) =>
+                l := self.links[ix]
+                .Start(.Image(l.link_type, l.dest, l.title, l.id))
+            .Heading(level, attrs) =>
+                if attrs == 0:
+                    .Start(.Heading(u8(level), .None, []))
+                else:
+                    h := self.headings[attrs - 1]
+                    .Start(.Heading(u8(level), h.id, h.classes))
+            .FencedCodeBlock(cow) => .Start(.CodeBlock(true, self.cows[cow]))
+            .IndentCodeBlock => .Start(.CodeBlock(false, ""))
+            .BlockQuote(kind) => .Start(.BlockQuote(kind))
+            .List(_, c, start) =>
+                .Start(.List(if c == 46 || c == 41: .Some(start) else: .None))
+            .ListItem(_) => .Start(.Item)
+            .TableHead => .Start(.TableHead)
+            .TableCell => .Start(.TableCell)
+            .TableRow => .Start(.TableRow)
+            .Table(ix) => .Start(.Table(self.alignments[ix]))
+            .FootnoteDefinition(cow) => .Start(.FootnoteDefinition(self.cows[cow]))
+            .Math(cow, display) =>
+                if display: .DisplayMath(self.cows[cow]) else: .InlineMath(self.cows[cow])
+            .DefinitionList(_) => .Start(.DefinitionList)
+            .DefinitionListTitle => .Start(.DefinitionListTitle)
+            .DefinitionListDefinition(_) => .Start(.DefinitionListDefinition)
+            _ => .Text(self.text.slice(item.start, item.end))
+
+    fn emit_all(&mut self) -> List[Spanned]:
+        let mut out: List[Spanned] = []
+        self.cur = if self.nodes.len() > 1: 1 else: 0
+        self.spine.clear()
+        while true:
+            if self.cur == 0:
+                popped := self.spine.pop()
+                if popped.is_none():
+                    break
+                ix := popped.unwrap()
+                self.cur = ix
+                node := self.nodes[ix]
+                self.next_sibling(ix)
+                out.push(
+                    Spanned {
+                        event: .End(self.tag_end(node.item.body)),
+                        start: node.item.start,
+                        end: node.item.end,
+                    },
+                )
+            else:
+                cur_ix := self.cur
+                if is_maybe_inline(&self.body(cur_ix)):
+                    self.handle_inline()
+                item := self.nodes[cur_ix].item
+                event := self.item_event(item)
+                match event:
+                    .Start(_) => _ := self.push()
+                    _ => self.next_sibling(cur_ix)
+                out.push(Spanned { event: event, start: item.start, end: item.end })
+        out
+
+fn min_usize(a: usize, b: usize) -> usize:
+    if a < b: a else: b
+
+fn trim_label(s: string) -> string:
+    let lo = 0
+    let hi = s.len()
+    let b: List[u8] = s.bytes().collect()
+    while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 13 || b[hi - 1] == 10 || b[hi - 1] == 9):
+        hi -= 1
+    while lo < hi && (b[lo] == 32 || b[lo] == 13 || b[lo] == 10 || b[lo] == 9):
+        lo += 1
+    s.slice(lo, hi)
+
+## Computes the number of header columns from the pipes on a table line.
+fn count_header_cols(
+    b: &List[u8],
+    end: usize,
+    pipes0: usize,
+    start0: usize,
+    last_pipe_ix: usize,
+) -> usize:
+    let pipes = pipes0
+    let start = start0 + count_ws_no_nl(b, start0, end)
+    if start < end && b[start] == 124:
+        pipes -= 1
+    if scan_blank_line(b, last_pipe_ix + 1, end).is_some(): pipes else: pipes + 1
+
+## (content length, range inside `{...}`) of a heading's trailing attribute block.
+fn extract_attribute_block(b: &List[u8], lo: usize, hi: usize) -> (usize, (usize, usize)?):
+    heading_len := hi - lo
+    let ix = heading_len
+    while ix > 0:
+        c := b[lo + ix - 1]
+        if c == 10 || c == 13 || c == 32 || c == 9:
+            ix -= 1
+        else:
+            break
+    if ix == 0:
+        return (heading_len, .None)
+    close := ix - 1
+    if b[lo + close] != 125:
+        return (heading_len, .None)
+    ix -= 1
+    while ix > 0:
+        c := b[lo + ix - 1]
+        if c == 123 || c == 125 || c == 60 || c == 62 || c == 92 || c == 10 || c == 13:
+            break
+        ix -= 1
+    if ix == 0:
+        return (heading_len, .None)
+    open := ix - 1
+    if b[lo + open] != 123:
+        return (heading_len, .None)
+    (open, .Some((ix, close)))
+
+fn parse_inside_attribute_block(inside: string) -> HeadingAttrs:
+    let id: string? = .None
+    let mut classes: List[string] = []
+    for attr in split_ascii_whitespace(inside):
+        if attr.len() > 1:
+            if attr.starts_with("#"):
+                id = .Some(attr.slice(1, attr.len()))
+            else if attr.starts_with("."):
+                classes.push(attr.slice(1, attr.len()))
+    HeadingAttrs { id: id, classes: classes }
+
+fn split_ascii_whitespace(s: string) -> List[string]:
+    let b: List[u8] = s.bytes().collect()
+    let mut out: List[string] = []
+    let start = 0
+    let in_word = false
+    for k in 0..b.len():
+        # Rust's `u8::is_ascii_whitespace`: no vertical tab
+        c := b[k]
+        ws := c == 32 || c == 9 || c == 10 || c == 12 || c == 13
+        if ws && in_word:
+            out.push(s.slice(start, k))
+            in_word = false
+        else if !ws && !in_word:
+            start = k
+            in_word = true
+    if in_word:
+        out.push(s.slice(start, b.len()))
+    out
+
+## Parse `src` into pulldown-cmark-compatible events with source ranges.
+pub fn run_parse(src: string) -> List[Spanned]:
+    let b: List[u8] = src.bytes().collect()
+    len := b.len()
+    limit := if len > 100000: len else: 100000
+    let mut p = Parser {
+        text: src,
+        b: b,
+        len: len,
+        nodes: [Node { item: Item { start: 0, end: 0, body: .Root } }],
+        link_ref_expansion_limit: limit,
+    }
+    p.run_first_pass()
+    p.emit_all()

@@ -1,0 +1,16 @@
+# Prints pkg.cmark's events for each file, in tools/cmarkdump's format.
+# Usage: hd run cmarkdump -- FILE...   (several files: each preceded by "== PATH")
+
+use pkg.cmark.dump_events
+use std.cli.{Args, args}
+use std.console.print
+use std.fs.{FsRead, read_text}
+use std.path.Path
+
+files := args()
+for file in files:
+    if files.len() > 1:
+        println("== $file")
+    match read_text!(Path(file)):
+        .Ok(text) => print(dump_events(text))
+        .Err(error) => println("error: $file: $error")
