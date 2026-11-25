@@ -3,8 +3,8 @@
 # usage: tools/golden.sh [plain|ansi] [name-filter]   (run from the package root)
 fmt=${1:-plain}
 filter=${2:-}
-hd build --release >/dev/null || exit 1
-wasm=build/release/md-reader.wasm
+hd build >/dev/null || exit 1
+wasm=build/debug/md-reader.wasm
 out=build/golden
 mkdir -p "$out"
 pass=0; fail=0; failed=""
