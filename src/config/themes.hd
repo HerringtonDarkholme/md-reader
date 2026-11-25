@@ -1,0 +1,379 @@
+## Theme colors in configuration, custom themes, and choosing the theme
+## (Leaf's `theme/resolution.rs` and `theme/serde.rs`).
+
+use pkg.style.{Color, rgb}
+use pkg.theme.{AppTheme, Preset, default_preset, parse_preset, preset_theme}
+use pkg.diff.{DiffTheme, preset_diff_theme}
+use std.fs.{FsRead, read_text, stat}
+use std.path.Path
+use super.toml.{Value, parse_toml}
+use super.fields.{set_diff_color, set_markdown_color, ui_fields}
+
+fn hex_byte(text: string) -> u8?:
+    let n: u32 = 0
+    for c in text.chars():
+        let .Some(d) = c.to_digit(16) else:
+            return .None
+        n = n * 16 + d
+    .Some(u8(n))
+
+fn is_hex(text: string) -> bool:
+    text.chars().all(fn(c): c.to_digit(16).is_some())
+
+## `#rgb`, `#rrggbb`, or the same without `#`.
+fn parse_hex_color(value: string) -> Color?:
+    hex := value.strip_prefix("#").unwrap_or(value)
+    if !is_hex(hex):
+        return .None
+    if hex.len() == 3:
+        let mut doubled: List[string] = []
+        for c in hex.chars():
+            doubled.push("$c$c")
+        return parse_hex_color(doubled.join(""))
+    if hex.len() != 6:
+        return .None
+    .Some(rgb(hex_byte(hex.slice(0, 2))?, hex_byte(hex.slice(2, 4))?, hex_byte(hex.slice(4, 6))?))
+
+## `rgb(r, g, b)`.
+fn parse_rgb_color(value: string) -> Color?:
+    inner := value.trim().strip_prefix("rgb(")?.strip_suffix(")")?
+    parts := inner.split(",").map(fn(p): p.trim())
+    if parts.len() != 3:
+        return .None
+    .Some(
+        rgb(
+            parts[0].parse::[u8]().ok()?,
+            parts[1].parse::[u8]().ok()?,
+            parts[2].parse::[u8]().ok()?,
+        ),
+    )
+
+## A color name as ratatui reads it: `light-blue`, `bright red`, `grey`, an
+## index `0`..`255`, or `#rrggbb`.
+fn parse_named_color(value: string) -> Color?:
+    name := value.lower()
+        .replace(" ", "")
+        .replace("-", "")
+        .replace("_", "")
+        .replace("bright", "light")
+        .replace("grey", "gray")
+        .replace("silver", "gray")
+        .replace("lightblack", "darkgray")
+        .replace("lightwhite", "white")
+        .replace("lightgray", "white")
+    match name:
+        "reset" => .Some(.Reset)
+        "black" => .Some(.Black)
+        "red" => .Some(.Red)
+        "green" => .Some(.Green)
+        "yellow" => .Some(.Yellow)
+        "blue" => .Some(.Blue)
+        "magenta" => .Some(.Magenta)
+        "cyan" => .Some(.Cyan)
+        "gray" => .Some(.Gray)
+        "darkgray" => .Some(.DarkGray)
+        "lightred" => .Some(.LightRed)
+        "lightgreen" => .Some(.LightGreen)
+        "lightyellow" => .Some(.LightYellow)
+        "lightblue" => .Some(.LightBlue)
+        "lightmagenta" => .Some(.LightMagenta)
+        "lightcyan" => .Some(.LightCyan)
+        "white" => .Some(.White)
+        _ =>
+            match value.parse::[u8]():
+                .Ok(index) => .Some(.Indexed(index))
+                .Err(_) =>
+                    if value.starts_with("#") && value.len() == 7:
+                        parse_hex_color(value)
+                    else:
+                        .None
+
+## A theme color from text: hex, `rgb(...)`, a name, or an index.
+pub fn parse_theme_color(value0: string) -> Color?:
+    value := value0.trim()
+    if value == "":
+        return .None
+    parse_hex_color(value).or(parse_rgb_color(value)).or(parse_named_color(value))
+
+## A theme color from TOML: text or `[r, g, b]`.
+fn color_value(value: &Value, field: string) -> Result[Color, string]:
+    match *value:
+        .Str(text) =>
+            match parse_theme_color(text):
+                .Some(c) => .Ok(c)
+                .None => .Err("invalid theme color: $text for key `$field`")
+        .Array(items) =>
+            if items.len() != 3:
+                return .Err("theme RGB array must contain exactly 3 values for key `$field`")
+            let mut parts: List[u8] = []
+            for (i, item) in items.iter().enumerate():
+                name := ["red", "green", "blue"][i]
+                let .Int(n) = item else:
+                    return .Err("invalid type: expected a color for key `$field`")
+                if n < 0 || n > 255:
+                    return .Err("$name theme color component out of range for key `$field`")
+                parts.push(u8(n))
+            .Ok(rgb(parts[0], parts[1], parts[2]))
+        _ =>
+            .Err(
+                "invalid type: ${value.type_name()}, expected a color name, hex color string, rgb(...) string, or [r, g, b] for key `$field`",
+            )
+
+## A custom theme: a base preset, a syntax theme and color overrides.
+@derive(Eq, Debug)
+pub struct CustomThemeConfig:
+    pub base: string? = .None
+    pub syntax: string? = .None
+    pub markdown: List[(string, Color)] = []
+    pub diff: List[(string, Color)] = []
+
+fn optional_string(table: &Value, key: string) -> Result[string?, string]:
+    match table.get(key):
+        .None => .Ok(.None)
+        .Some(.Str(text)) => .Ok(.Some(text))
+        .Some(other) => .Err("invalid type: ${other.type_name()}, expected a string for key `$key`")
+
+fn color_overrides(
+    table: &Value,
+    section: string,
+    known: fn(string) -> bool,
+) -> Result[List[(string, Color)], string]:
+    let mut out: List[(string, Color)] = []
+    match table.get(section):
+        .None => .Ok(out)
+        .Some(.Table(entries)) =>
+            for (field, value) in entries:
+                if known(field):
+                    out.push((field, color_value(&value, field)?))
+            .Ok(out)
+        .Some(other) =>
+            .Err("invalid type: ${other.type_name()}, expected a table for key `$section`")
+
+fn is_markdown_field(field: string) -> bool:
+    let mut probe = preset_theme(.OceanDark).markdown
+    set_markdown_color(&mut probe, field, .Reset)
+
+fn is_diff_field(field: string) -> bool:
+    let mut probe = preset_diff_theme(.OceanDark)
+    set_diff_color(&mut probe, field, .Reset)
+
+fn is_ui_field(field: string) -> bool:
+    ui_fields().contains(&field)
+
+## Decode a custom theme table (a theme file, or `[themes.NAME]`).
+pub fn decode_custom_theme(table: &Value) -> Result[CustomThemeConfig, string]:
+    match *table:
+        .Table(_) => pass
+        _ => return .Err("invalid type: ${table.type_name()}, expected a theme table")
+    _ := color_overrides(table, "ui", is_ui_field)?
+    .Ok(
+        CustomThemeConfig {
+            base: optional_string(table, "base")?,
+            syntax: optional_string(table, "syntax")?,
+            markdown: color_overrides(table, "markdown", is_markdown_field)?,
+            diff: color_overrides(table, "diff", is_diff_field)?,
+        },
+    )
+
+## A chosen theme, with the diff colors that go with it.
+@derive(Eq, Debug)
+pub struct ResolvedTheme:
+    ## The preset or custom theme name.
+    pub name: string
+    pub app: AppTheme
+    pub diff: DiffTheme
+    ## The preset itself, or the base of a custom theme.
+    pub preset: Preset
+    pub custom: bool
+
+impl ResolvedTheme:
+    pub fn of_preset(preset: Preset) -> ResolvedTheme:
+        name := match preset:
+            .Arctic => "arctic"
+            .Forest => "forest"
+            .OceanDark => "ocean"
+            .SolarizedDark => "solarized-dark"
+        ResolvedTheme {
+            name: name,
+            app: preset_theme(preset),
+            diff: preset_diff_theme(preset),
+            preset: preset,
+            custom: false,
+        }
+
+    pub fn default() -> ResolvedTheme:
+        ResolvedTheme::of_preset(default_preset())
+
+## Build a custom theme over its base preset.
+pub fn custom_theme_selection(
+    name: string,
+    config: &CustomThemeConfig,
+) -> Result[ResolvedTheme, string]:
+    let base: Preset = default_preset()
+    match config.base:
+        .Some(base_name) =>
+            match parse_preset(base_name):
+                .Some(p) => base = p
+                .None => return .Err("Unknown base theme \"$base_name\" for custom theme \"$name\"")
+        .None => pass
+    let mut theme = ResolvedTheme::of_preset(base)
+    theme.name = name
+    theme.custom = true
+    match config.syntax:
+        .Some(syntax) =>
+            if syntax.trim() == "":
+                return .Err("Empty syntax theme for custom theme \"$name\"")
+            theme.app.syntax_theme_name = syntax.trim()
+        .None => pass
+    for (field, color) in config.markdown:
+        _ := set_markdown_color(&mut theme.app.markdown, field, color)
+    for (field, color) in config.diff:
+        _ := set_diff_color(&mut theme.diff, field, color)
+    .Ok(theme)
+
+## Whether a theme name is a file path rather than a name.
+pub fn looks_like_theme_file(name: string) -> bool:
+    name.ends_with(".toml") || name.contains("/") || name.contains("\\")
+
+fn is_absolute(path: string) -> bool:
+    path.starts_with("/") || path.starts_with("\\") || (path.len() > 2 && path.slice(1, 3) == ":\\")
+
+## A relative theme path is read from `base_dir` when there is one.
+pub fn resolve_theme_file_path(name: string, base_dir: string?) -> string:
+    if is_absolute(name):
+        return name
+    match base_dir:
+        .Some(dir) => "${Path(dir).join(name)}"
+        .None => name
+
+fn file_stem(path: string) -> string?:
+    Path(path).file_stem().filter(fn(stem): *stem != "")
+
+## Read and apply a theme file.
+pub fn load_theme_file!(path: string, name: string) -> Result[ResolvedTheme, string] $ FsRead:
+    text := match read_text!(Path(path)):
+        .Ok(text) => text
+        .Err(error) => return .Err("Cannot read theme file \"$path\": $error")
+    table := match parse_toml(text):
+        .Ok(table) => table
+        .Err(error) => return .Err("Could not parse theme file \"$path\": $error")
+    config := match decode_custom_theme(&table):
+        .Ok(config) => config
+        .Err(error) => return .Err("Could not parse theme file \"$path\": $error")
+    custom_theme_selection(file_stem(path).unwrap_or(name), &config)
+
+fn is_file!(path: string) -> bool $ FsRead:
+    match stat!(Path(path)):
+        .Ok(.Some(entry)) => entry.kind == .File
+        _ => false
+
+## Resolve a theme name: a preset, a `[themes.NAME]` entry, a theme file
+## path (relative to `base_dir`), or `NAME.toml` in `themes_dir`.
+pub fn resolve_theme_selection!(
+    name0: string,
+    custom_themes: &List[(string, CustomThemeConfig)],
+    base_dir: string?,
+    themes_dir: string?,
+) -> Result[ResolvedTheme, string] $ FsRead:
+    name := name0.trim()
+    if name == "":
+        return .Err("Theme name cannot be empty")
+    match parse_preset(name):
+        .Some(preset) => return .Ok(ResolvedTheme::of_preset(preset))
+        .None => pass
+    for (custom_name, config) in *custom_themes:
+        if custom_name == name:
+            return custom_theme_selection(name, &config)
+    if looks_like_theme_file(name):
+        return load_theme_file!(resolve_theme_file_path(name, base_dir), name)
+    match themes_dir:
+        .Some(dir) =>
+            candidate := "${Path(dir).join("$name.toml")}"
+            if is_file!(candidate):
+                return load_theme_file!(candidate, name)
+        .None => pass
+    .Err("Unknown theme \"$name\"")
+
+tests:
+    use std.fs.{FsWrite, MemoryFs, create_dir_all, write_text}
+
+    it("parses hex, rgb, named and indexed colors"):
+        assert_equal(parse_theme_color("#ff8800"), .Some(rgb(255, 136, 0)))
+        assert_equal(parse_theme_color("fff"), .Some(rgb(255, 255, 255)))
+        assert_equal(parse_theme_color(" rgb(1, 2, 3) "), .Some(rgb(1, 2, 3)))
+        assert_equal(parse_theme_color("Light-Blue"), .Some(Color.LightBlue))
+        assert_equal(parse_theme_color("bright red"), .Some(Color.LightRed))
+        assert_equal(parse_theme_color("grey"), .Some(Color.Gray))
+        assert_equal(parse_theme_color("light gray"), .Some(Color.White))
+        assert_equal(parse_theme_color("42"), .Some(Color.Indexed(42)))
+        assert_equal(parse_theme_color("rgb(1, 2)"), .None)
+        assert_equal(parse_theme_color("#ggg"), .None)
+        assert_equal(parse_theme_color(""), .None)
+
+    it("reads RGB arrays and rejects bad colors"):
+        assert_equal(
+            color_value(&Value.Array([.Int(1), .Int(2), .Int(3)]), "text"),
+            .Ok(rgb(1, 2, 3)),
+        )
+        assert(color_value(&Value.Array([.Int(1), .Int(2)]), "text").is_err())
+        assert(color_value(&Value.Array([.Int(1), .Int(2), .Int(256)]), "text").is_err())
+        assert(color_value(&Value.Str("nope"), "text").is_err())
+
+    it("builds a custom theme over its base"):
+        table := parse_toml(
+            "base = \"forest\"\nsyntax = \"Solarized (light)\"\n[markdown]\ntext = \"#010203\"\nunknown = \"whatever\"\n[diff]\nadd_fg = [9, 9, 9]\n[ui]\ntoc_bg = \"#eee8d5\"\n",
+        )
+            .expect("toml")
+        config := decode_custom_theme(&table).expect("theme")
+        theme := custom_theme_selection("mine", &config).expect("resolved")
+        assert_equal(theme.name, "mine")
+        assert_equal(theme.preset, .Forest)
+        assert_equal(theme.app.syntax_theme_name, "Solarized (light)")
+        assert_equal(theme.app.markdown.text, rgb(1, 2, 3))
+        assert_equal(theme.app.markdown.heading_1, preset_theme(.Forest).markdown.heading_1)
+        assert_equal(theme.diff.add_fg, rgb(9, 9, 9))
+
+    it("rejects an unknown base, an empty syntax and a bad override"):
+        assert(custom_theme_selection("x", &CustomThemeConfig { base: .Some("nope") }).is_err())
+        assert(custom_theme_selection("x", &CustomThemeConfig { syntax: .Some("  ") }).is_err())
+        assert(
+            decode_custom_theme(&parse_toml("[markdown]\ntext = \"bogus\"\n").expect("toml"))
+                .is_err(),
+        )
+        assert(decode_custom_theme(&parse_toml("[ui]\ntoc_bg = 5\n").expect("toml")).is_err())
+
+    it("resolves presets, config themes, files and the themes folder"):
+        fs := MemoryFs::new()
+        $.with(FsWrite=fs):
+            assert(create_dir_all!(Path("/cfg/leaf/themes")).is_ok())
+            _ := write_text!(
+                Path("/cfg/leaf/my.toml"),
+                "base = \"arctic\"\n[markdown]\ntext = \"#000000\"\n",
+            )
+            _ := write_text!(Path("/cfg/leaf/themes/dusk.toml"), "[markdown]\ntext = \"#111111\"\n")
+        customs := [("cfg-theme", CustomThemeConfig { base: .Some("solarized") })]
+        $.with(FsRead=fs):
+            assert_equal(
+                resolve_theme_selection!("dark", &customs, .None, .None).map(fn(t): t.preset),
+                .Ok(Preset.OceanDark),
+            )
+            assert_equal(
+                resolve_theme_selection!("cfg-theme", &customs, .None, .None).map(fn(t): t.preset),
+                .Ok(Preset.SolarizedDark),
+            )
+            file := resolve_theme_selection!("my.toml", &customs, .Some("/cfg/leaf"), .None)
+                .expect("file theme")
+            assert_equal(file.name, "my")
+            assert_equal(file.app.markdown.text, rgb(0, 0, 0))
+            dusk := resolve_theme_selection!("dusk", &customs, .None, .Some("/cfg/leaf/themes"))
+                .expect("themes dir")
+            assert_equal(dusk.app.markdown.text, rgb(17, 17, 17))
+            assert_equal(
+                resolve_theme_selection!("nope", &customs, .None, .None).err(),
+                .Some("Unknown theme \"nope\""),
+            )
+            assert(resolve_theme_selection!("missing.toml", &customs, .None, .None).is_err())
+            assert_equal(
+                resolve_theme_selection!("  ", &customs, .None, .None).err(),
+                .Some("Theme name cannot be empty"),
+            )

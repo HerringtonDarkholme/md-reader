@@ -1,0 +1,1072 @@
+## A static rendering of Leaf's unified diff view: the per-file frame,
+## hunk headers, the old/new line-number gutter and +/- rows
+## (Leaf's `render/diff/builder_unified.rs`, `frame*.rs`, `gutter.rs`, `body.rs`).
+
+use pkg.style.{CROSSED_OUT, BOLD, Color, Line, Span, Style}
+use pkg.width.{clusters, display_width, expand_tabs}
+use super.theme.DiffTheme
+use super.types.{
+    DiffFile,
+    FileChange,
+    Hunk,
+    HunkLine,
+    NO_NEWLINE_MARKER,
+    WordDiffKind,
+    WordDiffSegment,
+    line_change_counts,
+    line_sides,
+}
+
+HUNK_HEADER_MINUS := "−"
+CR_MARKER := "␍"
+
+## Rendering options.
+pub struct RenderOptions:
+    pub width: usize
+    ## Show the old/new line-number gutter.
+    pub line_numbers: bool = true
+
+fn fg(c: Color) -> Style:
+    Style::fg(c)
+
+fn fg_bg(f: Color, b: Color) -> Style:
+    Style::fg(f).with_bg(b)
+
+fn bg_only(b: Color) -> Style:
+    Style::new().with_bg(b)
+
+fn span_width(span: &Span) -> usize:
+    display_width(span.content)
+
+fn spans_width(spans: &List[Span], from: usize, to: usize) -> usize:
+    let total = 0
+    for i in from..to:
+        total += span_width(&spans[i])
+    total
+
+# ---- per-row metadata ----
+
+struct Row:
+    line: Line
+    old: u32 = 0
+    new: u32 = 0
+    status: List[Span]? = .None
+
+fn row(line: Line) -> Row:
+    Row { line: line }
+
+# ---- frame pieces (frame.rs) ----
+
+fn file_path(file: &DiffFile) -> string:
+    match file.change:
+        .Renamed(_, to, _) => return to
+        _ => pass
+    if file.new_path == "" || file.new_path == "/dev/null": file.old_path else: file.new_path
+
+fn is_meta_with_hunks(file: &DiffFile) -> bool:
+    if file.hunks.is_empty():
+        return false
+    match file.change:
+        .ModeOnly(_, _) => true
+        .Renamed(_, _, _) => true
+        _ => false
+
+fn status_label(file: &DiffFile) -> string:
+    match file.change:
+        .Modified => "modified"
+        .Added => "new file"
+        .Deleted => "deleted"
+        .Renamed(_, _, _) =>
+            if is_meta_with_hunks(file): "modified" else: "renamed"
+        .Binary => "binary"
+        .ModeOnly(_, _) =>
+            if is_meta_with_hunks(file): "modified" else: "mode changed"
+        .Submodule => "subproject"
+
+fn count_spans(theme: &DiffTheme, added: usize, deleted: usize) -> List[Span]:
+    [
+        Span::styled(" · ", fg(theme.file_separator_fg)),
+        Span::styled("+$added", fg(theme.add_fg)),
+        Span::styled(" ", fg(theme.frame_fg)),
+        Span::styled("$HUNK_HEADER_MINUS$deleted", fg(theme.del_fg)),
+    ]
+
+fn file_top(file: &DiffFile, theme: &DiffTheme, added: usize, deleted: usize) -> Row:
+    line := Line::of(
+        [
+            Span::styled("┌─ ", fg(theme.frame_fg)),
+            Span::styled("${file_path(file)} ", fg(theme.filename_fg).bold()),
+        ],
+    )
+    status := [
+        Span::styled(status_label(file), fg(theme.hunk_header_fg)),
+        count_spans(theme, added, deleted)...,
+    ]
+    Row { line: line, status: .Some(status) }
+
+fn meta_label(change: &FileChange) -> string:
+    match *change:
+        .Binary => "binary"
+        .ModeOnly(_, _) => "mode changed"
+        .Renamed(_, _, _) => "renamed"
+        _ => ""
+
+fn meta_hunk_header(theme: &DiffTheme, label: string, added: usize, deleted: usize) -> Line:
+    Line::of(
+        [
+            Span::styled("├─ ", fg(theme.frame_fg)),
+            Span::styled(label, fg(theme.hunk_header_fg)),
+            count_spans(theme, added, deleted)...,
+        ],
+    )
+
+fn border_blank(theme: &DiffTheme) -> Line:
+    Line::of([Span::styled("│", fg(theme.frame_fg))])
+
+fn border_span(theme: &DiffTheme) -> Span:
+    Span::styled("│", fg(theme.frame_fg))
+
+fn bordered_note(theme: &DiffTheme, text: string) -> Line:
+    Line::of(
+        [
+            Span::styled("│", fg(theme.frame_fg)),
+            Span::styled("!", fg_bg(theme.meta_note_sigil_fg, theme.meta_note_bg)),
+            Span::styled(text, fg_bg(theme.meta_note_fg, theme.meta_note_bg)),
+        ],
+    )
+
+fn is_exec_mode(mode: string) -> bool:
+    let .Some(c) = mode.chars().skip(3).next() else:
+        return false
+    match c.to_digit(8):
+        .Some(d) => d % 2 == 1
+        .None => false
+
+## A friendly description of a mode change.
+pub fn mode_change_label(old_mode: string, new_mode: string) -> string:
+    if old_mode.starts_with("100") && new_mode.starts_with("100"):
+        old_exec := is_exec_mode(old_mode)
+        new_exec := is_exec_mode(new_mode)
+        if !old_exec && new_exec:
+            return "executable permission added"
+        if old_exec && !new_exec:
+            return "executable permission removed"
+    old_link := old_mode.starts_with("120")
+    new_link := new_mode.starts_with("120")
+    if !old_link && new_link:
+        return "converted to symlink"
+    if old_link && !new_link:
+        return "converted from symlink"
+    "mode changed"
+
+fn hunk_header(
+    hunk: &Hunk,
+    theme: &DiffTheme,
+    added: usize,
+    deleted: usize,
+    change: &FileChange,
+) -> Line:
+    start := if hunk.header.new_start != 0: hunk.header.new_start else: hunk.header.old_start
+    around := fg(theme.hunk_header_fg)
+    let mut spans = [Span::styled("├─ ", fg(theme.frame_fg))]
+    match *change:
+        .Added => spans.push(Span::styled("new file", around))
+        .Deleted => spans.push(Span::styled("deleted", around))
+        .Submodule => spans.push(Span::styled("subproject", around))
+        _ =>
+            spans.push(Span::styled("around ", around))
+            spans.push(Span::styled("line $start", around))
+    if added != 0 || deleted != 0:
+        spans.extend(count_spans(theme, added, deleted))
+    Line::of(spans)
+
+fn file_bottom(theme: &DiffTheme) -> Line:
+    Line::of([Span::styled("└─", fg(theme.frame_fg))])
+
+# ---- body (body.rs) ----
+
+## Control characters shown as `^X`; a trailing CR is dropped and reported.
+fn sanitize_text(raw: string) -> (string, bool):
+    let body = raw
+    let had_cr = false
+    match raw.strip_suffix("\r"):
+        .Some(rest) =>
+            body = rest
+            had_cr = true
+        .None => pass
+    let needs = false
+    for c in body.chars():
+        cp := c.to_u32()
+        if (cp < 32 && c != '\t') || cp == 127 || (cp >= 128 && cp < 160):
+            needs = true
+            break
+    if !needs:
+        return (body, had_cr)
+    let mut parts: List[string] = []
+    for c in body.chars():
+        cp := c.to_u32()
+        if c == '\t':
+            parts.push("\t")
+        else if cp < 32:
+            caret := match string::from_utf8([u8(cp + 64)]):
+                .Ok(t) => t
+                .Err(_) => "?"
+            parts.push("^$caret")
+        else if cp == 127:
+            parts.push("^?")
+        else if cp >= 128 && cp < 160:
+            parts.push("\u{FFFD}")
+        else:
+            parts.push(c.to_string())
+    (parts.join(""), had_cr)
+
+fn display_text(raw: string) -> (string, bool):
+    let (text, had_cr) = sanitize_text(raw)
+    (expand_tabs(text, 0), had_cr)
+
+fn is_del(l: &HunkLine) -> bool:
+    match *l:
+        .Del(_) => true
+        _ => false
+
+fn is_add(l: &HunkLine) -> bool:
+    match *l:
+        .Add(_) => true
+        _ => false
+
+fn is_empty_context(l: &HunkLine) -> bool:
+    match *l:
+        .Context(s) => s == ""
+        _ => false
+
+## Pairs (deleted index, added index) of a run of deletions followed by additions.
+fn change_pairs(lines: &List[HunkLine]) -> List[(usize, usize)]:
+    let mut pairs: List[(usize, usize)] = []
+    let i = 0
+    while i < lines.len():
+        if !is_del(&lines[i]):
+            i += 1
+            continue
+        del_start := i
+        while i < lines.len() && is_del(&lines[i]):
+            i += 1
+        del_end := i
+        while i < lines.len() && lines[i] == .NoNewline:
+            i += 1
+        add_start := i
+        while i < lines.len() && is_add(&lines[i]):
+            i += 1
+        del_n := del_end - del_start
+        add_n := i - add_start
+        count := if del_n < add_n: del_n else: add_n
+        for k in 0..count:
+            pairs.push((del_start + k, add_start + k))
+    pairs
+
+fn prepare_hunk_lines(lines: &List[HunkLine]) -> List[HunkLine]:
+    let mut crs: List[bool] = []
+    let mut out: List[HunkLine] = []
+    for line in *lines:
+        let cr = false
+        let prepared: HunkLine = match line:
+            .Context(s) => .Context(display_text(s)._0)
+            .Del(s) =>
+                let (text, had) = display_text(s)
+                cr = had
+                .Del(text)
+            .Add(s) =>
+                let (text, had) = display_text(s)
+                cr = had
+                .Add(text)
+            .Combined(prefix, s) => .Combined(prefix, display_text(s)._0)
+            .WordDiff(segments) =>
+                .WordDiff(
+                    segments.map(
+                        fn(seg):
+                            WordDiffSegment { kind: seg.kind, text: sanitize_text(seg.text)._0 }
+                    )
+                )
+            .NoNewline => .NoNewline
+        out.push(prepared)
+        crs.push(cr)
+    for (d, a) in change_pairs(lines):
+        if crs[d] != crs[a]:
+            idx := if crs[d]: d else: a
+            match out[idx]:
+                .Del(text) => out[idx] = .Del(text + CR_MARKER)
+                .Add(text) => out[idx] = .Add(text + CR_MARKER)
+                _ => pass
+    out
+
+# Token classes for intra-line diffs: 0 word, 1 space, 2 other.
+fn tok_class(c: char) -> u8:
+    if c.is_alphanumeric() || c == '_': 0 else if c.is_whitespace(): 1 else: 2
+
+fn tokenize(s: string) -> List[string]:
+    let mut out: List[string] = []
+    let mut current: List[char] = []
+    let cls: u8 = 3
+    for c in s.chars():
+        k := tok_class(c)
+        if k == 2 || k != cls:
+            if !current.is_empty():
+                out.push(current.iter().collect::[string]())
+                current.clear()
+        current.push(c)
+        cls = k
+        if k == 2:
+            out.push(current.iter().collect::[string]())
+            current.clear()
+            cls = 3
+    if !current.is_empty():
+        out.push(current.iter().collect::[string]())
+    out
+
+fn char_count(s: string) -> usize:
+    s.chars().count()
+
+fn sum_chars(toks: &List[string], from: usize, to: usize) -> usize:
+    let n = 0
+    for i in from..to:
+        n += char_count(toks[i])
+    n
+
+MAX_LCS_CELLS := 250000
+
+## Per-character "unchanged" masks for a deleted/added pair, or `.None`
+## when the lines share too little to be worth highlighting.
+fn char_diff_masks(a: string, b: string) -> (List[bool], List[bool])?:
+    a_len := char_count(a)
+    b_len := char_count(b)
+    if a_len == 0 || b_len == 0:
+        return .None
+    ta := tokenize(a)
+    tb := tokenize(b)
+    max_prefix := if ta.len() < tb.len(): ta.len() else: tb.len()
+    let prefix = 0
+    while prefix < max_prefix && ta[prefix] == tb[prefix]:
+        prefix += 1
+    let suffix = 0
+    while suffix < max_prefix - prefix && ta[ta.len() - 1 - suffix] == tb[tb.len() - 1 - suffix]:
+        suffix += 1
+    a_mid_end := ta.len() - suffix
+    b_mid_end := tb.len() - suffix
+    a_pre := sum_chars(&ta, 0, prefix)
+    b_pre := sum_chars(&tb, 0, prefix)
+    a_mid_chars := sum_chars(&ta, prefix, a_mid_end)
+    b_mid_chars := sum_chars(&tb, prefix, b_mid_end)
+    m := a_mid_end - prefix
+    n := b_mid_end - prefix
+    if m == 0 && n == 0:
+        return .None
+    let mut keep_a: List[bool] = [for _ in 0..m => false]
+    let mut keep_b: List[bool] = [for _ in 0..n => false]
+    if m > 0 && n > 0 && m * n <= MAX_LCS_CELLS:
+        let mut dp: List[List[u32]] = [for _ in 0..(m + 1) => [for _ in 0..(n + 1) => 0u32]]
+        for i in 0..m:
+            for j in 0..n:
+                if ta[prefix + i] == tb[prefix + j]:
+                    dp[i + 1][j + 1] = dp[i][j] + 1
+                else:
+                    up := dp[i][j + 1]
+                    left := dp[i + 1][j]
+                    dp[i + 1][j + 1] = if left > up: left else: up
+        let i = m
+        let j = n
+        let lcs_chars = 0
+        while i > 0 && j > 0:
+            if ta[prefix + i - 1] == tb[prefix + j - 1]:
+                keep_a[i - 1] = true
+                keep_b[j - 1] = true
+                lcs_chars += char_count(ta[prefix + i - 1])
+                i -= 1
+                j -= 1
+            else if dp[i - 1][j] >= dp[i][j - 1]:
+                i -= 1
+            else:
+                j -= 1
+        common_a := a_len - a_mid_chars
+        common_b := b_len - b_mid_chars
+        shared := (if common_a < common_b: common_a else: common_b) + lcs_chars
+        shorter := if a_len < b_len: a_len else: b_len
+        if shorter > 0 && shared * 100 < shorter * 30:
+            return .None
+    .Some(
+        (
+            side_mask(&ta, prefix, a_mid_end, &keep_a, a_len, a_pre),
+            side_mask(&tb, prefix, b_mid_end, &keep_b, b_len, b_pre),
+        ),
+    )
+
+fn side_mask(
+    toks: &List[string],
+    prefix: usize,
+    mid_end: usize,
+    keep: &List[bool],
+    total: usize,
+    pre_chars: usize,
+) -> List[bool]:
+    let mut mask: List[bool] = [for _ in 0..total => false]
+    for k in 0..pre_chars:
+        mask[k] = true
+    let cursor = pre_chars
+    for i in prefix..mid_end:
+        clen := char_count(toks[i])
+        if keep[i - prefix]:
+            for k in cursor..(cursor + clen):
+                mask[k] = true
+        cursor += clen
+    for k in cursor..total:
+        mask[k] = true
+    mask
+
+fn cr_marker_mask(text: string) -> List[bool]?:
+    if !text.ends_with(CR_MARKER):
+        return .None
+    len := char_count(text)
+    .Some([for i in 0..len => i + 1 < len])
+
+fn line_text(l: &HunkLine) -> string:
+    match *l:
+        .Del(s) => s
+        .Add(s) => s
+        _ => ""
+
+## (deleted-side mask, added-side mask) per line.
+fn compute_intra_masks(lines: &List[HunkLine]) -> List[(List[bool]?, List[bool]?)]:
+    let mut out: List[(List[bool]?, List[bool]?)] = [for _ in 0..lines.len() => (.None, .None)]
+    for (d, a) in change_pairs(lines):
+        old := line_text(&lines[d])
+        new := line_text(&lines[a])
+        if old == "" || new == "":
+            continue
+        match char_diff_masks(old, new):
+            .Some((mask_a, mask_b)) =>
+                out[d] = (.Some(mask_a), out[d]._1)
+                out[a] = (out[a]._0, .Some(mask_b))
+            .None => pass
+    for i in 0..lines.len():
+        match lines[i]:
+            .Del(s) if out[i]._0.is_none() => out[i] = (cr_marker_mask(s), out[i]._1)
+            .Add(s) if out[i]._1.is_none() => out[i] = (out[i]._0, cr_marker_mask(s))
+            _ => pass
+    out
+
+## Split `text` into runs where the mask changes, giving changed runs `intra_bg`.
+fn apply_intra_mask(text: string, style: Style, mask: &List[bool], intra_bg: Color) -> List[Span]:
+    let mut out: List[Span] = []
+    let mut run: List[char] = []
+    let current = true
+    let i = 0
+    for c in text.chars():
+        common := mask.get(i).unwrap_or(true)
+        if i > 0 && common != current && !run.is_empty():
+            out.push(
+                Span::styled(
+                    run.iter().collect::[string](),
+                    if current: style else: style.with_bg(intra_bg)
+                )
+            )
+            run.clear()
+        current = common
+        run.push(c)
+        i += 1
+    if !run.is_empty():
+        out.push(
+            Span::styled(
+                run.iter().collect::[string](),
+                if current: style else: style.with_bg(intra_bg)
+            )
+        )
+    out
+
+fn body_line(
+    theme: &DiffTheme,
+    text: string,
+    text_fg: Color,
+    bg: Color?,
+    intra_bg: Color?,
+    mask: List[bool]?,
+) -> Line:
+    let base = fg(text_fg)
+    let sigil = Span::styled(" ", Style::new())
+    let sep = Span::styled(" ", Style::new())
+    match bg:
+        .Some(b) =>
+            base = base.with_bg(b)
+            sep = Span::styled(" ", bg_only(b))
+            if b == theme.add_bg:
+                sigil = Span::styled("+", fg_bg(theme.add_fg, theme.add_bg))
+            else if b == theme.del_bg:
+                sigil = Span::styled("-", fg_bg(theme.del_fg, theme.del_bg))
+            else:
+                sigil = Span::styled(" ", bg_only(b))
+        .None => pass
+    let mut spans = [border_span(theme), sigil, sep]
+    match (mask, intra_bg, bg):
+        (.Some(m), .Some(ibg), .Some(_)) if m.len() == char_count(text) =>
+            spans.extend(apply_intra_mask(text, base, &m, ibg))
+        _ => spans.push(Span::styled(text, base))
+    Line::of(spans)
+
+fn combined_row_bg(prefix: string, theme: &DiffTheme) -> Color?:
+    plus := prefix.contains("+")
+    minus := prefix.contains("-")
+    if plus && minus:
+        .Some(theme.meta_note_bg)
+    else if plus:
+        .Some(theme.add_bg)
+    else if minus:
+        .Some(theme.del_bg)
+    else:
+        .None
+
+fn combined_line(theme: &DiffTheme, prefix: string, content: string) -> Line:
+    bg := combined_row_bg(prefix, theme)
+    with_bg := fn(s: Style) -> Style:
+        match bg:
+            .Some(b) => s.with_bg(b)
+            .None => s
+    let mut spans = [border_span(theme)]
+    for c in prefix.chars():
+        color := if c == '+': theme.add_fg else if c == '-': theme.del_fg else: theme.frame_fg
+        spans.push(Span::styled(c.to_string(), with_bg(fg(color))))
+    spans.push(Span::styled(" ", with_bg(Style::new())))
+    spans.push(Span::styled(content, with_bg(fg(theme.context_fg))))
+    Line::of(spans)
+
+fn word_diff_line(theme: &DiffTheme, segments: &List[WordDiffSegment], sides: (bool, bool)) -> Line:
+    let (sigil, sigil_style) = match sides:
+        (true, false) => ("-", fg_bg(theme.del_fg, theme.del_bg))
+        (false, true) => ("+", fg_bg(theme.add_fg, theme.add_bg))
+        _ => (" ", Style::new())
+    sep_style := match sigil_style.bg:
+        .Some(b) => bg_only(b)
+        .None => Style::new()
+    let mut spans = [
+        border_span(theme),
+        Span::styled(sigil, sigil_style),
+        Span::styled(" ", sep_style),
+    ]
+    let width = 0
+    for seg in *segments:
+        text := expand_tabs(seg.text, width)
+        width += display_width(text)
+        style := match seg.kind:
+            .Common => fg(theme.context_fg)
+            .Add => fg_bg(theme.add_fg, theme.add_bg)
+            .Del => fg_bg(theme.del_fg, theme.del_bg).add_mod(CROSSED_OUT())
+        spans.push(Span::styled(text, style))
+    Line::of(spans)
+
+# ---- the builder (builder_unified.rs) ----
+
+fn count_hunk_changes(hunk: &Hunk) -> (usize, usize):
+    let added = 0
+    let deleted = 0
+    for line in hunk.lines:
+        let (a, d) = line_change_counts(&line)
+        added += a
+        deleted += d
+    (added, deleted)
+
+## (added, deleted) line counts of a file.
+pub fn count_file_changes(file: &DiffFile) -> (usize, usize):
+    let added = 0
+    let deleted = 0
+    for hunk in file.hunks:
+        let (a, d) = count_hunk_changes(&hunk)
+        added += a
+        deleted += d
+    (added, deleted)
+
+fn build_file(
+    rows: &mut List[Row],
+    meta_only_bottoms: &mut List[usize],
+    file: &DiffFile,
+    theme: &DiffTheme,
+) -> void:
+    let (file_add, file_del) = count_file_changes(file)
+    rows.push(file_top(file, theme, file_add, file_del))
+    rows.push(row(border_blank(theme)))
+    combined_meta := is_meta_with_hunks(file)
+    label := meta_label(&file.change)
+    if label != "":
+        let (ma, md) = if combined_meta: (0, 0) else: (file_add, file_del)
+        rows.push(row(meta_hunk_header(theme, label, ma, md)))
+        rows.push(row(border_blank(theme)))
+    if file.is_binary():
+        rows.push(row(bordered_note(theme, " binary content not shown")))
+    else:
+        match file.change:
+            .ModeOnly(old_mode, new_mode) =>
+                rows.push(row(bordered_note(theme, " ${mode_change_label(old_mode, new_mode)}")))
+            .Renamed(from, _, _) => rows.push(row(bordered_note(theme, " renamed from $from")))
+            _ => pass
+    if combined_meta:
+        rows.push(row(border_blank(theme)))
+
+    for (hi, hunk) in file.hunks.iter().enumerate():
+        let (hunk_add, hunk_del) = count_hunk_changes(&hunk)
+        rows.push(row(hunk_header(&hunk, theme, hunk_add, hunk_del, &file.change)))
+        rows.push(row(border_blank(theme)))
+        let cur_old = hunk.header.old_start
+        let cur_new = hunk.header.new_start
+        prepared := prepare_hunk_lines(&hunk.lines)
+        let skip_leading = 0
+        while skip_leading < prepared.len() && is_empty_context(&prepared[skip_leading]):
+            skip_leading += 1
+        let trailing = 0
+        while (
+            trailing < prepared.len() - skip_leading
+            && is_empty_context(&prepared[prepared.len() - 1 - trailing])
+        ):
+            trailing += 1
+        cur_old += u32(skip_leading)
+        cur_new += u32(skip_leading)
+        body := prepared.slice(skip_leading, prepared.len() - trailing)
+        masks := compute_intra_masks(&body)
+        for li in 0..body.len():
+            hunk_line := body[li]
+            if (
+                hunk_line == .NoNewline
+                && body.slice(li + 1, body.len()).contains(&HunkLine.NoNewline)
+            ):
+                continue
+            match hunk_line:
+                .Context(s) =>
+                    rows.push(
+                        Row {
+                            line: body_line(theme, s, theme.context_fg, .None, .None, .None),
+                            old: cur_old,
+                            new: cur_new,
+                        },
+                    )
+                    cur_old += 1
+                    cur_new += 1
+                .Add(s) =>
+                    rows.push(
+                        Row {
+                            line: body_line(
+                                theme,
+                                s,
+                                theme.add_fg,
+                                .Some(theme.add_bg),
+                                .Some(theme.intra_add),
+                                masks[li]._1,
+                            ),
+                            new: cur_new,
+                        },
+                    )
+                    cur_new += 1
+                .Del(s) =>
+                    rows.push(
+                        Row {
+                            line: body_line(
+                                theme,
+                                s,
+                                theme.del_fg,
+                                .Some(theme.del_bg),
+                                .Some(theme.intra_del),
+                                masks[li]._0,
+                            ),
+                            old: cur_old,
+                        },
+                    )
+                    cur_old += 1
+                .NoNewline =>
+                    rows.push(
+                        row(
+                            Line::of(
+                                [
+                                    border_span(theme),
+                                    Span::raw(" "),
+                                    Span::raw(" "),
+                                    Span::styled(NO_NEWLINE_MARKER(), fg(theme.context_fg)),
+                                ],
+                            ),
+                        ),
+                    )
+                .Combined(prefix, content) =>
+                    rows.push(row(combined_line(theme, prefix, content)))
+                    cur_old += 1
+                    cur_new += 1
+                .WordDiff(segments) =>
+                    sides := line_sides(&hunk_line)
+                    o := if sides._0: cur_old else: 0
+                    n := if sides._1: cur_new else: 0
+                    if sides._0:
+                        cur_old += 1
+                    if sides._1:
+                        cur_new += 1
+                    rows.push(Row { line: word_diff_line(theme, &segments, sides), old: o, new: n })
+        if hi + 1 < file.hunks.len():
+            rows.push(row(border_blank(theme)))
+
+    if !file.nested_submodule_diff.is_empty():
+        rows.push(row(bordered_note(theme, "  submodule contents")))
+        for nf in file.nested_submodule_diff:
+            path := if nf.new_path == "" || nf.new_path == "/dev/null":
+                nf.old_path
+            else:
+                nf.new_path
+            rows.push(row(bordered_note(theme, "    · $path")))
+            if !nf.nested_submodule_diff.is_empty():
+                rows.push(row(bordered_note(theme, "      (nested submodule)")))
+            for h in nf.hunks:
+                rows.push(row(bordered_note(theme, "      ${h.header_raw}")))
+
+    meta_only := match file.change:
+        .ModeOnly(_, _) => !combined_meta
+        .Renamed(_, _, _) => !combined_meta
+        _ => false
+    if file.is_binary() || meta_only:
+        meta_only_bottoms.push(rows.len())
+    rows.push(row(file_bottom(theme)))
+
+## Digit widths of the old and new line-number columns.
+fn gutter_digit_widths(files: &List[DiffFile]) -> (usize, usize):
+    let max_old: u32 = 1
+    let max_new: u32 = 1
+    for f in *files:
+        for h in f.hunks:
+            if h.header.old_start + h.header.old_count > max_old:
+                max_old = h.header.old_start + h.header.old_count
+            if h.header.new_start + h.header.new_count > max_new:
+                max_new = h.header.new_start + h.header.new_count
+    ("$max_old".len(), "$max_new".len())
+
+# ---- gutter, truncation and right edge (gutter.rs, truncate.rs, frame_close.rs) ----
+
+fn starts_with_border(spans: &List[Span]) -> bool:
+    match spans.first():
+        .Some(s) => s.content == "│"
+        .None => false
+
+fn apply_number_gutter(r: &mut Row, theme: &DiffTheme, widths: (usize, usize)) -> void:
+    spans := r.line.spans
+    if !starts_with_border(&spans) || spans.len() < 3:
+        return
+    if spans[1].content == "!" && spans[1].style.bg.is_some():
+        return
+    old := if r.old == 0: "".pad_start(widths._0) else: "${r.old}".pad_start(widths._0)
+    new := if r.new == 0: "".pad_start(widths._1) else: "${r.new}".pad_start(widths._1)
+    let old_style = fg(theme.frame_fg)
+    let new_style = fg(theme.frame_fg)
+    let frame_style = fg(theme.frame_fg)
+    if r.new > 0 && r.old == 0:
+        new_style = fg(theme.add_fg).with_bg(theme.add_bg)
+        old_style = old_style.with_bg(theme.add_bg)
+        frame_style = frame_style.with_bg(theme.add_bg)
+    else if r.old > 0 && r.new == 0:
+        old_style = fg(theme.del_fg).with_bg(theme.del_bg)
+        new_style = new_style.with_bg(theme.del_bg)
+        frame_style = frame_style.with_bg(theme.del_bg)
+    r.line.spans.insert(1, Span::styled(old, old_style))
+    r.line.spans.insert(2, Span::styled(" ", frame_style))
+    r.line.spans.insert(3, Span::styled(new, new_style))
+    r.line.spans.insert(4, Span::styled("│", frame_style))
+
+fn row_bg(r: &Row, theme: &DiffTheme) -> Color?:
+    if r.new > 0 && r.old == 0:
+        .Some(theme.add_bg)
+    else if r.old > 0 && r.new == 0:
+        .Some(theme.del_bg)
+    else:
+        .None
+
+fn pad_span(width: usize, bg: Color?) -> Span:
+    Span::styled(
+        " ".repeat(width),
+        match bg:
+            .Some(b) => bg_only(b)
+            .None => Style::new()
+    )
+
+## The longest head of `text` that fits in `max_width` columns, with its width.
+fn head_within_width(text: string, max_width: usize) -> (string, usize):
+    let width = 0
+    let mut parts: List[string] = []
+    for (cluster, w) in clusters(text):
+        if width + w > max_width:
+            break
+        parts.push(cluster)
+        width += w
+    (parts.join(""), width)
+
+fn truncate_spans_tail(
+    spans: &mut List[Span],
+    preserved_end: usize,
+    budget: usize,
+    bg: Color?,
+) -> void:
+    if spans.len() <= preserved_end || budget == 0:
+        spans.truncate(preserved_end)
+        return
+    before_ellipsis := budget - 1
+    let used = 0
+    let cut_at = spans.len()
+    let keep: Span? = .None
+    for k in preserved_end..spans.len():
+        w := span_width(&spans[k])
+        if used + w > before_ellipsis:
+            let (head, head_width) = head_within_width(spans[k].content, before_ellipsis - used)
+            cut_at = k
+            if head != "":
+                keep = .Some(Span::styled(head, spans[k].style))
+            used += head_width
+            break
+        used += w
+    spans.truncate(cut_at)
+    match keep:
+        .Some(s) => spans.push(s)
+        .None => pass
+    if before_ellipsis > used:
+        spans.push(pad_span(before_ellipsis - used, bg))
+    spans.push(
+        Span::styled(
+            "…",
+            match bg:
+                .Some(b) => bg_only(b)
+                .None => Style::new()
+        )
+    )
+
+fn truncate_body_row(r: &mut Row, width: usize, theme: &DiffTheme) -> void:
+    if width < 2:
+        return
+    spans := r.line.spans
+    if !starts_with_border(&spans) || spans.len() < 3:
+        return
+    has_gutter := spans.len() >= 8 && spans[4].content == "│"
+    preserved_end := if has_gutter: 7 else: 3
+    preserved := spans_width(&spans, 0, preserved_end)
+    if preserved + 1 >= width:
+        return
+    tail := spans_width(&spans, preserved_end, spans.len())
+    if preserved + tail < width:
+        return
+    bg := row_bg(r, theme)
+    truncate_spans_tail(&mut r.line.spans, preserved_end, width - 1 - preserved, bg)
+
+fn close_right(r: &mut Row, width: usize, theme: &DiffTheme, gutter_col: usize?) -> void:
+    let .Some(first) = r.line.spans.first() else:
+        return
+    let .Some(lead) = first.content.chars().next() else:
+        return
+    let (right_char, fill_char) = match lead:
+        '┌' => ("┐", "─")
+        '├' => ("│", " ")
+        '└' => ("┘", "─")
+        '│' => ("│", " ")
+        _ => return
+    style := fg(theme.frame_fg)
+    existing := spans_width(&r.line.spans, 0, r.line.spans.len())
+    if lead == '┌':
+        match r.status:
+            .Some(status) =>
+                status_width := spans_width(&status, 0, status.len())
+                overhead := existing + status_width + 4
+                if overhead <= width:
+                    fill := width - overhead
+                    if fill > 0:
+                        match gutter_col:
+                            .Some(col) if col >= existing && col < existing + fill =>
+                                if col > existing:
+                                    r.line.spans.push(
+                                        Span::styled("─".repeat(col - existing), style),
+                                    )
+                                r.line.spans.push(Span::styled("┬", style))
+                                if existing + fill > col + 1:
+                                    r.line.spans.push(
+                                        Span::styled("─".repeat(existing + fill - col - 1), style),
+                                    )
+                            _ => r.line.spans.push(Span::styled("─".repeat(fill), style))
+                    r.line.spans.push(Span::styled(" ", style))
+                    r.line.spans.extend(status)
+                    r.line.spans.push(Span::styled(" ", style))
+                    r.line.spans.push(Span::styled("─", style))
+                    r.line.spans.push(Span::styled(right_char, style))
+                else:
+                    r.line.spans.push(Span::styled(" ", style))
+                    r.line.spans.extend(status)
+                    r.line.spans.push(Span::styled(" ", style))
+                    r.line.spans.push(Span::styled(right_char, style))
+                return
+            .None => pass
+    if existing + 1 > width:
+        return
+    pad := width - 1 - existing
+    connector := match lead:
+        '└' => "┴"
+        '┌' => "┬"
+        '├' => "┼"
+        _ => ""
+    if connector != "":
+        match gutter_col:
+            .Some(col) if col > existing && col < existing + pad =>
+                r.line.spans.push(Span::styled(fill_char.repeat(col - existing), style))
+                r.line.spans.push(Span::styled(connector, style))
+                r.line.spans.push(
+                    Span::styled(fill_char.repeat(existing + pad - col - 1) + right_char, style),
+                )
+                return
+            _ => pass
+    let body_bg: Color? = .None
+    if lead == '│':
+        body_bg = r.line.spans.get(1).and_then(fn(s): s.style.bg).or(row_bg(r, theme))
+    match body_bg:
+        .Some(b) =>
+            if pad > 0:
+                r.line.spans.push(Span::styled(fill_char.repeat(pad), bg_only(b)))
+            r.line.spans.push(Span::styled(right_char, style))
+        .None => r.line.spans.push(Span::styled(fill_char.repeat(pad) + right_char, style))
+
+## Replace a tee or bar at `col` on a meta-only bottom row (strip_mid_at_col).
+fn strip_mid_at_col(line: &mut Line, col: usize) -> void:
+    let acc = 0
+    for k in 0..line.spans.len():
+        w := span_width(&line.spans[k])
+        if col < acc + w:
+            chars := line.spans[k].content.chars().collect::[List[char]]()
+            local := col - acc
+            if local >= chars.len():
+                return
+            c := chars[local]
+            if c != '│' && c != '┬' && c != '┴' && c != '┼':
+                return
+            let left: char? = if local > 0: .Some(chars[local - 1]) else: last_char_before(line, k)
+            let right: char? = if local + 1 < chars.len():
+                .Some(chars[local + 1])
+            else:
+                first_char_after(line, k)
+            repl := if left == .Some('─') || right == .Some('─'): '─' else: ' '
+            let mut out = chars
+            out[local] = repl
+            line.spans[k] = Span::styled(out.iter().collect::[string](), line.spans[k].style)
+            return
+        acc += w
+
+fn last_char_before(line: &Line, k: usize) -> char?:
+    let i = k
+    while i > 0:
+        i -= 1
+        match line.spans[i].content.chars().last():
+            .Some(c) => return .Some(c)
+            .None => pass
+    .None
+
+fn first_char_after(line: &Line, k: usize) -> char?:
+    for i in (k + 1)..line.spans.len():
+        match line.spans[i].content.chars().next():
+            .Some(c) => return .Some(c)
+            .None => pass
+    .None
+
+## Render parsed diff files as framed, numbered, colored lines.
+pub fn render_unified(
+    files: List[DiffFile],
+    options: RenderOptions,
+    theme: &DiffTheme,
+) -> List[Line]:
+    if files.is_empty():
+        return [Line::of([Span::styled("No changes to display", fg(theme.context_fg))])]
+    let mut rows: List[Row] = []
+    let mut meta_only_bottoms: List[usize] = []
+    for (fi, file) in files.iter().enumerate():
+        build_file(&mut rows, &mut meta_only_bottoms, &file, theme)
+        if fi + 1 < files.len():
+            rows.push(row(Line::empty()))
+    widths := gutter_digit_widths(&files)
+    let gutter_col: usize? = if options.line_numbers:
+        .Some(1 + widths._0 + 1 + widths._1)
+    else:
+        .None
+    let mut out: List[Line] = []
+    for (i, r0) in rows.iter().enumerate():
+        let mut r = r0
+        if options.line_numbers:
+            apply_number_gutter(&mut r, theme, widths)
+        truncate_body_row(&mut r, options.width, theme)
+        close_right(&mut r, options.width, theme, gutter_col)
+        match gutter_col:
+            .Some(col) if meta_only_bottoms.contains(&i) => strip_mid_at_col(&mut r.line, col)
+            _ => pass
+        out.push(r.line)
+    out
+
+tests:
+    use super.parser.parse_unified_diff
+    use super.theme.base_dark_diff
+
+    fn plain(lines: List[Line]) -> List[string]:
+        lines.map(fn(l): l.plain())
+
+    it("renders a framed, numbered modification"):
+        src := "diff --git a/src/foo.rs b/src/foo.rs\nindex abc1234..def5678 100644\n--- a/src/foo.rs\n+++ b/src/foo.rs\n@@ -1,3 +1,3 @@\n fn main() {\n-    println!(\"hello\");\n+    println!(\"world\");\n }\n"
+        theme := base_dark_diff()
+        out := plain(render_unified(parse_unified_diff(src), RenderOptions { width: 40 }, &theme))
+        assert_equal(
+            out,
+            [
+                "┌─ src/foo.rs ────── modified · +1 −1 ─┐",
+                "│                                      │",
+                "├─ around line 1 · +1 −1               │",
+                "│                                      │",
+                "│1 1│  fn main() {                     │",
+                "│2  │-     println!(\"hello\");          │",
+                "│  2│+     println!(\"world\");          │",
+                "│3 3│  }                               │",
+                "└───┴──────────────────────────────────┘",
+            ],
+        )
+
+    it("truncates long rows with an ellipsis and can hide the gutter"):
+        src := "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-${"a".repeat(50)}\n+b\n"
+        theme := base_dark_diff()
+        out := plain(
+            render_unified(
+                parse_unified_diff(src),
+                RenderOptions { width: 30, line_numbers: false },
+                &theme,
+            ),
+        )
+        assert_equal(out[4], "│- aaaaaaaaaaaaaaaaaaaaaaaaa…│")
+        assert_equal(out[out.len() - 1], "└────────────────────────────┘")
+
+    it("notes binary files and mode changes"):
+        theme := base_dark_diff()
+        bin := plain(
+            render_unified(
+                parse_unified_diff(
+                    "diff --git a/logo.png b/logo.png\nBinary files a/logo.png and b/logo.png differ\n",
+                ),
+                RenderOptions { width: 40 },
+                &theme,
+            ),
+        )
+        assert(
+            bin.any(
+                fn(l):
+                    (
+                        l.starts_with("│! binary content not shown ")
+                        && l.ends_with(" │")
+                        && display_width(*l) == 40
+                    )
+            )
+        )
+        assert_equal(mode_change_label("100644", "100755"), "executable permission added")
+        assert_equal(mode_change_label("100644", "120000"), "converted to symlink")
+
+    it("says when there is nothing to show"):
+        theme := base_dark_diff()
+        assert_equal(
+            plain(render_unified([], RenderOptions { width: 40 }, &theme)),
+            ["No changes to display"],
+        )
+
+    it("highlights only the changed words of a paired line"):
+        let (a, b) = char_diff_masks("let x = 1;", "let x = 2;").expect("similar lines")
+        assert_equal(a.filter(fn(k): !*k).len(), 1)
+        assert_equal(b.filter(fn(k): !*k).len(), 1)
+        assert(char_diff_masks("abc", "xyz").is_none())

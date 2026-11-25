@@ -1,0 +1,923 @@
+## Unified, git, combined and word diff parsing (Leaf's `diff/parser.rs`).
+
+use super.types.{
+    DiffFile,
+    FileChange,
+    GIT_FILE_HEADER_PREFIXES,
+    Hunk,
+    HunkHeader,
+    HunkLine,
+    NO_NEWLINE_MARKER,
+    WordDiffKind,
+    WordDiffSegment,
+    line_sides,
+    strip_prefix,
+}
+
+GITLINK_MODE := "160000"
+DEV_NULL := "/dev/null"
+
+@derive(Eq, Debug)
+enum WordDiffFormat:
+    Off
+    Plain
+    Porcelain
+
+## Lines of `src` without their `\n`, as Rust's `split_inclusive('\n')` gives.
+fn source_lines(src: string) -> List[string]:
+    if src == "":
+        return []
+    let mut pieces = src.split("\n")
+    if src.ends_with("\n"):
+        _ := pieces.pop()
+    pieces
+
+## Parse diff text into one entry per file.
+pub fn parse_unified_diff(src: string) -> List[DiffFile]:
+    let mut parser = Parser { word_diff: word_diff_format(src) }
+    for line in source_lines(src):
+        parser.push_line(line)
+    parser.finish()
+
+fn first_char(line: string) -> char?:
+    line.chars().next()
+
+fn word_diff_format(src: string) -> WordDiffFormat:
+    lines := src.lines()
+    let old_left: u32 = 0
+    let new_left: u32 = 0
+    let after_hunk_line = false
+    let has_change = false
+    let has_markers = false
+    for i in 0..lines.len():
+        line := lines[i]
+        ends_hunk := old_left == 1 && new_left == 1 && line.starts_with("--- ")
+        file_header := !ends_hunk && is_file_header_at(&lines, i)
+        if file_header || line.starts_with("@@"):
+            if has_markers && (old_left > 0 || new_left > 0):
+                return .Plain
+            old_left = 0
+            new_left = 0
+            has_change = false
+            has_markers = false
+            after_hunk_line = false
+            if !file_header && !line.starts_with("@@@"):
+                match parse_hunk_header(line):
+                    .Some((header, _)) =>
+                        old_left = header.old_count
+                        new_left = header.new_count
+                    .None => pass
+            continue
+        if line == "~" && (old_left > 0 || new_left > 0 || after_hunk_line):
+            return .Porcelain
+        if old_left == 0 && new_left == 0:
+            c := first_char(line)
+            after_hunk_line = (
+                after_hunk_line
+                && (c == .Some('+') || c == .Some('-') || c == .Some(' '))
+            )
+            continue
+        after_hunk_line = true
+        has_markers = has_markers || has_word_diff_markers(line)
+        match first_char(line):
+            .Some('+') =>
+                new_left = if new_left > 0: new_left - 1 else: 0
+                has_change = true
+            .Some('-') =>
+                old_left = if old_left > 0: old_left - 1 else: 0
+                has_change = true
+            .Some(' ') =>
+                old_left = if old_left > 0: old_left - 1 else: 0
+                new_left = if new_left > 0: new_left - 1 else: 0
+            .None =>
+                old_left = if old_left > 0: old_left - 1 else: 0
+                new_left = if new_left > 0: new_left - 1 else: 0
+            .Some('\\') => pass
+            .Some(_) => return .Plain
+        if old_left == 0 && new_left == 0:
+            if has_markers && !has_change:
+                return .Plain
+            has_change = false
+            has_markers = false
+    if has_markers && (old_left > 0 || new_left > 0):
+        return .Plain
+    .Off
+
+fn has_git_header_prefix(line: string) -> bool:
+    for prefix in GIT_FILE_HEADER_PREFIXES():
+        if line.starts_with(prefix):
+            return true
+    false
+
+fn is_file_header_at(lines: &List[string], i: usize) -> bool:
+    line := lines[i]
+    next1 := lines.get(i + 1).unwrap_or("")
+    next2 := lines.get(i + 2).unwrap_or("")
+    (
+        has_git_header_prefix(line)
+        || is_submodule_marker_line(line)
+        || (line.starts_with("--- ") && next1.starts_with("+++ ") && next2.starts_with("@@"))
+    )
+
+fn has_word_diff_markers(line: string) -> bool:
+    match try_parse_word_diff(line):
+        .Some(segments) =>
+            segments.any(fn(s): s.kind != .Common)
+        .None => false
+
+struct Parser:
+    word_diff: WordDiffFormat
+    porcelain_segments: List[WordDiffSegment] = []
+    pending_plain_header: string? = .None
+    files: List[DiffFile] = []
+    has_current: bool = false
+    current: DiffFile = DiffFile::new("", "", "")
+    has_hunk: bool = false
+    hunk: Hunk = Hunk {
+        header: HunkHeader {
+            old_start: 0,
+            old_count: 0,
+            new_start: 0,
+            new_count: 0,
+            section: .None,
+            parent_count: 1,
+        },
+        header_raw: "",
+    }
+    hunk_old_left: u32 = 0
+    hunk_new_left: u32 = 0
+    in_submodule: bool = false
+    submodule_buf: List[string] = []
+    submodule_prefix: string = ""
+    submodule_prefixed: bool? = .None
+    pending_plain_old: string? = .None
+
+impl Parser:
+    fn push_line(&mut self, raw: string) -> void:
+        line := raw.strip_suffix("\r").unwrap_or(raw)
+
+        if self.in_submodule:
+            prefix := self.submodule_prefix
+            other_submodule := (
+                is_submodule_marker_line(line)
+                && !submodule_marker_path(line).starts_with(prefix)
+            )
+            let nested = !other_submodule
+            match line.strip_prefix("diff --git "):
+                .Some(rest) =>
+                    prefixed := strip_prefix(rest).starts_with(prefix)
+                    nested = match self.submodule_prefixed:
+                        .None =>
+                            if prefixed || self.submodule_buf.is_empty():
+                                self.submodule_prefixed = .Some(prefixed)
+                                true
+                            else:
+                                false
+                        .Some(true) => prefixed
+                        .Some(false) => true
+                .None => pass
+            if nested:
+                self.submodule_buf.push(raw)
+                return
+            self.flush_file()
+
+        if is_submodule_marker_line(line):
+            self.open_submodule(line)
+            return
+
+        match line.strip_prefix("diff --git "):
+            .Some(rest) =>
+                self.flush_hunk()
+                self.flush_file()
+                let (a, b) = split_diff_git_paths(rest)
+                self.pending_plain_header = .None
+                self.set_current(DiffFile::new(a, b, line))
+                return
+            .None => pass
+
+        combined := line.strip_prefix("diff --cc ").or(line.strip_prefix("diff --combined "))
+        match combined:
+            .Some(rest) =>
+                self.flush_hunk()
+                self.flush_file()
+                path := decode_path(rest)
+                self.pending_plain_header = .None
+                self.set_current(DiffFile::new(path, path, line))
+                return
+            .None => pass
+
+        if self.has_hunk && self.push_hunk_line(raw):
+            return
+
+        if is_plain_diff_command(line) && !self.has_hunk:
+            self.flush_file()
+            self.pending_plain_header = .Some(line)
+            return
+
+        if self.try_plain_file_header(line):
+            return
+
+        if !self.has_current:
+            return
+
+        if line.starts_with("@@"):
+            match parse_hunk_header(line):
+                .Some(parsed) => self.open_parsed_hunk(parsed._0, parsed._1)
+                .None => pass
+            return
+
+        self.handle_file_metadata(line)
+
+    fn set_current(&mut self, file: DiffFile) -> void:
+        self.current = file
+        self.has_current = true
+
+    fn reopen_hunk_at(&mut self, line: string) -> bool:
+        if !line.starts_with("@@"):
+            return false
+        let .Some(parsed) = parse_hunk_header(line) else:
+            return false
+        self.flush_hunk()
+        self.open_parsed_hunk(parsed._0, parsed._1)
+        true
+
+    fn open_parsed_hunk(&mut self, header: HunkHeader, header_raw: string) -> void:
+        self.hunk_old_left = header.old_count
+        self.hunk_new_left = header.new_count
+        self.hunk = Hunk { header: header, header_raw: header_raw }
+        self.has_hunk = true
+
+    fn push_hunk_line(&mut self, line: string) -> bool:
+        if self.word_diff != .Off:
+            return self.push_word_diff_line(line)
+        if !self.has_hunk:
+            return false
+        parent_count := self.hunk.header.parent_count
+        if parent_count >= 2:
+            match classify_hunk_line(line, parent_count):
+                .Some(hunk_line) =>
+                    self.hunk.lines.push(hunk_line)
+                    return true
+                .None =>
+                    self.flush_hunk()
+                    return false
+
+        if self.hunk_old_left == 0 && self.hunk_new_left == 0:
+            if line.starts_with("\\"):
+                self.hunk.lines.push(.NoNewline)
+                return true
+            self.flush_hunk()
+            return false
+
+        if self.reopen_hunk_at(line):
+            return true
+
+        hunk_line := classify_counted_hunk_line(line)
+        let (uses_old, uses_new) = line_sides(&hunk_line)
+        if uses_old && self.hunk_old_left > 0:
+            self.hunk_old_left -= 1
+        if uses_new && self.hunk_new_left > 0:
+            self.hunk_new_left -= 1
+        self.hunk.lines.push(hunk_line)
+        true
+
+    fn push_word_diff_line(&mut self, line: string) -> bool:
+        if self.reopen_hunk_at(line):
+            return true
+        if !self.has_hunk:
+            return false
+        if line.starts_with("\\ "):
+            self.hunk.lines.push(.NoNewline)
+            return true
+        if self.word_diff == .Porcelain:
+            match first_char(line):
+                .Some('~') =>
+                    segments := self.porcelain_segments
+                    self.porcelain_segments.clear()
+                    self.hunk.lines.push(word_diff_hunk_line(segments))
+                .Some(first) =>
+                    let kind: WordDiffKind = match first:
+                        '+' => .Add
+                        '-' => .Del
+                        ' ' => .Common
+                        _ => return false
+                    self.porcelain_segments.push(
+                        WordDiffSegment { kind: kind, text: line.slice(1, line.len()) },
+                    )
+                .None => return false
+            return true
+        self.hunk.lines.push(bare_word_diff_line(line))
+        true
+
+    fn try_plain_file_header(&mut self, line: string) -> bool:
+        match self.pending_plain_old:
+            .Some(old) =>
+                self.pending_plain_old = .None
+                match line.strip_prefix("+++ "):
+                    .Some(rest) =>
+                        self.flush_file()
+                        new := plain_header_path(rest)
+                        let mut file = DiffFile::new("", "", "--- $old")
+                        file.header_lines.push(line)
+                        match self.pending_plain_header:
+                            .Some(command) =>
+                                file.header_lines.insert(0, command)
+                                self.pending_plain_header = .None
+                            .None => pass
+                        set_header_old_path(&mut file, plain_header_path(old))
+                        set_header_new_path(&mut file, new)
+                        self.set_current(file)
+                        return true
+                    .None => pass
+            .None => pass
+        starts_plain_file := !self.has_current || !self.current.hunks.is_empty()
+        if starts_plain_file && !self.has_hunk:
+            match line.strip_prefix("--- "):
+                .Some(rest) =>
+                    self.pending_plain_old = .Some(rest)
+                    return true
+                .None => pass
+        false
+
+    fn open_submodule(&mut self, line: string) -> void:
+        self.flush_hunk()
+        path := submodule_marker_path(line)
+        if self.has_current && self.current.new_path == path:
+            self.current.header_lines.push(line)
+        else:
+            self.flush_file()
+            self.set_current(DiffFile::new(path, path, line))
+        self.current.change = .Submodule
+        self.submodule_prefix = "$path/"
+        self.submodule_prefixed = .None
+        self.in_submodule = true
+        self.submodule_buf.clear()
+
+    fn flush_submodule_nested(&mut self) -> void:
+        if !self.in_submodule:
+            return
+        self.in_submodule = false
+        text := if self.submodule_buf.is_empty(): "" else: self.submodule_buf.join("\n") + "\n"
+        self.submodule_buf.clear()
+        nested := parse_unified_diff(text)
+        if self.has_current && !nested.is_empty():
+            self.current.nested_submodule_diff = nested
+
+    fn handle_file_metadata(&mut self, line: string) -> void:
+        if !self.has_current:
+            return
+        self.current.header_lines.push(line)
+
+        match line.strip_prefix("--- "):
+            .Some(rest) =>
+                set_header_old_path(&mut self.current, decode_header_path(rest))
+                return
+            .None => pass
+        match line.strip_prefix("+++ "):
+            .Some(rest) =>
+                set_header_new_path(&mut self.current, decode_header_path(rest))
+                return
+            .None => pass
+        match line.strip_prefix("similarity index "):
+            .Some(rest) =>
+                similarity := rest.strip_suffix("%").unwrap_or(rest).trim().parse::[u16]().ok()
+                let (from, to, _) = renamed_parts(&self.current)
+                self.current.change = .Renamed(from, to, similarity)
+                return
+            .None => pass
+        match line.strip_prefix("rename from "):
+            .Some(rest) =>
+                from := decode_path(rest.trim())
+                let (_, to, similarity) = renamed_parts(&self.current)
+                self.current.change = .Renamed(from, to, similarity)
+                self.current.old_path = from
+                return
+            .None => pass
+        match line.strip_prefix("rename to "):
+            .Some(rest) =>
+                to := decode_path(rest.trim())
+                let (from, _, similarity) = renamed_parts(&self.current)
+                self.current.change = .Renamed(from, to, similarity)
+                self.current.new_path = to
+                return
+            .None => pass
+        match line.strip_prefix("old mode "):
+            .Some(rest) =>
+                old_mode := rest.trim()
+                change := self.current.change
+                match change:
+                    .ModeOnly(_, new_mode) => self.current.change = .ModeOnly(old_mode, new_mode)
+                    .Modified => self.current.change = .ModeOnly(old_mode, "")
+                    _ => pass
+                return
+            .None => pass
+        match line.strip_prefix("new mode "):
+            .Some(rest) =>
+                new_mode := rest.trim()
+                change := self.current.change
+                match change:
+                    .ModeOnly(old_mode, _) => self.current.change = .ModeOnly(old_mode, new_mode)
+                    .Modified => self.current.change = .ModeOnly("", new_mode)
+                    _ => pass
+                return
+            .None => pass
+        match line.strip_prefix("Binary files "):
+            .Some(rest) =>
+                match rest.strip_suffix(" differ"):
+                    .Some(paths) =>
+                        apply_binary_paths(&mut self.current, paths)
+                        mark_binary(&mut self.current)
+                        return
+                    .None => pass
+            .None => pass
+        if line.starts_with("GIT binary patch"):
+            mark_binary(&mut self.current)
+            return
+        if line.starts_with("Subproject commit "):
+            self.current.change = .Submodule
+            return
+        match line.strip_prefix("index "):
+            .Some(rest) =>
+                parts := rest.split_whitespace()
+                payload := parts.get(0).unwrap_or("")
+                mode := parts.get(1).unwrap_or("")
+                match payload.split_once(".."):
+                    .Some((old_sha, new_sha)) =>
+                        if old_sha != "":
+                            self.current.old_blob_sha = .Some(old_sha)
+                        if new_sha != "":
+                            self.current.new_blob_sha = .Some(new_sha)
+                    .None => pass
+                if mode == GITLINK_MODE && self.current.change == .Modified:
+                    self.current.change = .Submodule
+                return
+            .None => pass
+        if line.starts_with("new file mode ") && self.current.change == .Modified:
+            self.current.change = .Added
+        if line.starts_with("deleted file mode ") && self.current.change == .Modified:
+            self.current.change = .Deleted
+
+    fn flush_hunk(&mut self) -> void:
+        if !self.porcelain_segments.is_empty():
+            segments := self.porcelain_segments
+            self.porcelain_segments.clear()
+            if self.has_hunk:
+                self.hunk.lines.push(word_diff_hunk_line(segments))
+        self.hunk_old_left = 0
+        self.hunk_new_left = 0
+        if self.has_hunk:
+            self.has_hunk = false
+            if self.has_current:
+                self.current.hunks.push(self.hunk)
+
+    fn flush_file(&mut self) -> void:
+        self.flush_submodule_nested()
+        if self.has_current:
+            self.has_current = false
+            self.files.push(self.current)
+
+    fn finish(&mut self) -> List[DiffFile]:
+        self.flush_hunk()
+        self.flush_file()
+        self.files
+
+## The rename fields so far, or the current paths when not yet a rename.
+fn renamed_parts(file: &DiffFile) -> (string, string, u16?):
+    match file.change:
+        .Renamed(from, to, similarity) => (from, to, similarity)
+        _ => (file.old_path, file.new_path, .None)
+
+fn set_header_old_path(file: &mut DiffFile, path: string) -> void:
+    if path == DEV_NULL:
+        file.change = .Added
+        file.old_path = ""
+        return
+    file.old_path = strip_prefix(path)
+
+fn set_header_new_path(file: &mut DiffFile, path: string) -> void:
+    if path == DEV_NULL:
+        file.change = .Deleted
+        file.new_path = ""
+        return
+    file.new_path = strip_prefix(path)
+
+fn mark_binary(file: &mut DiffFile) -> void:
+    file.binary = true
+    if file.change == .Modified:
+        file.change = .Binary
+
+## Byte offsets of every non-overlapping ` and ` in `text`.
+fn and_positions(text: string) -> List[usize]:
+    let mut out: List[usize] = []
+    let from = 0
+    while from <= text.len():
+        rest := text.slice(from, text.len())
+        let .Some(i) = rest.find(" and ") else:
+            break
+        out.push(from + i)
+        from = from + i + 5
+    out
+
+fn apply_binary_paths(file: &mut DiffFile, paths: string) -> void:
+    if paths.starts_with("\""):
+        match take_quoted(paths):
+            .Some((a, tail)) =>
+                b := match tail.strip_prefix(" and "):
+                    .Some(rest) => decode_path(rest)
+                    .None => ""
+                set_binary_side_paths(file, a, b)
+            .None => pass
+        return
+    candidates := and_positions(paths)
+    old_path := file.old_path
+    new_path := file.new_path
+    let split: usize? = .None
+    for i in candidates:
+        a := paths.slice(0, i)
+        b := paths.slice(i + 5, paths.len())
+        agrees := (
+            a == DEV_NULL
+            || b == DEV_NULL
+            || (old_path != "" && strip_prefix(a) == old_path)
+            || (new_path != "" && strip_prefix(b) == new_path)
+        )
+        if agrees:
+            split = .Some(i)
+            break
+    if split.is_none() && old_path == "" && new_path == "":
+        for i in candidates:
+            if strip_prefix(paths.slice(0, i)) == strip_prefix(paths.slice(i + 5, paths.len())):
+                split = .Some(i)
+                break
+        if split.is_none():
+            split = candidates.first()
+    match split:
+        .Some(i) =>
+            set_binary_side_paths(
+                file,
+                paths.slice(0, i),
+                decode_path(paths.slice(i + 5, paths.len())),
+            )
+        .None => pass
+
+fn set_binary_side_paths(file: &mut DiffFile, a: string, b: string) -> void:
+    if a != "":
+        set_header_old_path(file, a)
+    if b != "":
+        set_header_new_path(file, b)
+
+fn is_plain_diff_command(line: string) -> bool:
+    let .Some(rest) = line.strip_prefix("diff ") else:
+        return false
+    let has_option = false
+    let has_operand = false
+    for token in rest.split_whitespace():
+        if token.starts_with("-"):
+            has_option = true
+        else:
+            has_operand = true
+    has_option && has_operand
+
+fn plain_header_path(rest: string) -> string:
+    match rest.split_once("\t"):
+        .Some((_, stamp)) if is_epoch_stamp(stamp) => DEV_NULL
+        _ => decode_header_path(rest)
+
+fn three_numbers(text: string, sep: string) -> List[i64]?:
+    parts := text.split(sep)
+    if parts.len() != 3:
+        return .None
+    let mut out: List[i64] = []
+    for part in parts:
+        match part.parse::[i64]():
+            .Ok(n) => out.push(n)
+            .Err(_) => return .None
+    .Some(out)
+
+fn is_epoch_stamp(stamp: string) -> bool:
+    parts := stamp.split_whitespace()
+    if parts.len() < 2:
+        return false
+    let .Some(ymd) = three_numbers(parts[0], "-") else:
+        return false
+    whole_seconds := parts[1].split(".")[0]
+    let .Some(hms) = three_numbers(whole_seconds, ":") else:
+        return false
+    let (y, m, d) = (ymd[0], ymd[1], ymd[2])
+    let (h, min, sec) = (hms[0], hms[1], hms[2])
+    in_range := (
+        y >= 1969
+        && y <= 1970
+        && m >= 1
+        && m <= 12
+        && d >= 1
+        && d <= 31
+        && h >= 0
+        && h <= 23
+        && min >= 0
+        && min <= 59
+        && sec >= 0
+        && sec <= 60
+    )
+    if !in_range:
+        return false
+    offset_minutes := match parts.get(2):
+        .Some(offset) => parse_utc_offset_minutes(offset)
+        .None => 0i64
+    local := days_from_civil(y, m, d) * 86400 + h * 3600 + min * 60 + sec
+    local - offset_minutes * 60 == 0
+
+fn parse_utc_offset_minutes(offset: string) -> i64:
+    let sign: i64 = 0
+    if offset.starts_with("+"):
+        sign = 1
+    else if offset.starts_with("-"):
+        sign = -1
+    else:
+        return 0
+    if offset.len() != 5:
+        return 0
+    for b in offset.slice(1, 5).bytes():
+        if b < 48 || b > 57:
+            return 0
+    hours := offset.slice(1, 3).parse::[i64]().unwrap_or(0)
+    minutes := offset.slice(3, 5).parse::[i64]().unwrap_or(0)
+    sign * (hours * 60 + minutes)
+
+fn div_floor(a: i64, b: i64) -> i64:
+    q := a / b
+    if (a % b != 0) && ((a < 0) != (b < 0)): q - 1 else: q
+
+fn days_from_civil(y0: i64, m: i64, d: i64) -> i64:
+    y := if m <= 2: y0 - 1 else: y0
+    era := div_floor(y, 400)
+    yoe := y - era * 400
+    mp := (m + 9) % 12
+    doy := (153 * mp + 2) / 5 + d - 1
+    doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+
+fn word_diff_hunk_line(segments: List[WordDiffSegment]) -> HunkLine:
+    if segments.all(fn(s): s.kind == .Common):
+        return .Context(segments.map(fn(s): s.text).join(""))
+    .WordDiff(segments)
+
+fn decode_header_path(rest0: string) -> string:
+    rest := rest0.trim_end()
+    if rest.starts_with("\""):
+        return decode_path(rest)
+    rest.split("\t")[0]
+
+fn decode_path(raw0: string) -> string:
+    raw := raw0.trim_end()
+    match take_quoted(raw):
+        .Some((path, _)) => path
+        .None => raw
+
+fn is_octal(b: u8) -> bool:
+    b >= 48 && b <= 55
+
+## Decode a C-quoted git path at the start of `s`; gives the path and the rest.
+fn take_quoted(s: string) -> (string, string)?:
+    bytes := s.bytes().collect::[List[u8]]()
+    if bytes.is_empty() || bytes[0] != 34:
+        return .None
+    let mut out: List[u8] = []
+    let i = 1
+    while i < bytes.len():
+        b := bytes[i]
+        if b == 34:
+            text := match string::from_utf8(out):
+                .Ok(text) => text
+                .Err(_) => "\u{FFFD}"
+            return .Some((text, s.slice(i + 1, s.len())))
+        if b == 92 && i + 1 < bytes.len():
+            c := bytes[i + 1]
+            if (
+                is_octal(c)
+                && i + 3 < bytes.len()
+                && is_octal(bytes[i + 2])
+                && is_octal(bytes[i + 3])
+            ):
+                value := u32(c - 48) * 64 + u32(bytes[i + 2] - 48) * 8 + u32(bytes[i + 3] - 48)
+                out.push(u8(value))
+                i += 4
+                continue
+            let decoded: u8 = match c:
+                97 => 7
+                98 => 8
+                116 => 9
+                110 => 10
+                118 => 11
+                102 => 12
+                114 => 13
+                other => other
+            out.push(decoded)
+            i += 2
+        else:
+            out.push(b)
+            i += 1
+    .None
+
+fn submodule_marker_path(line: string) -> string:
+    rest := line.strip_prefix("Submodule ").unwrap_or(line)
+    match rest.rfind(" "):
+        .Some(i) => rest.slice(0, i)
+        .None => rest
+
+fn is_submodule_marker_line(line: string) -> bool:
+    match line.strip_prefix("Submodule "):
+        .Some(rest) => rest.contains("..") && rest.trim_end().ends_with(":")
+        .None => false
+
+fn classify_hunk_line(line: string, parent_count: u8) -> HunkLine?:
+    if line == NO_NEWLINE_MARKER():
+        return .Some(.NoNewline)
+    if parent_count >= 2:
+        n := usize(parent_count)
+        if line == "":
+            return .Some(.Context(""))
+        let mut prefix: List[char] = []
+        let offset = 0
+        for c in line.chars():
+            if prefix.len() == n:
+                break
+            if c == '+' || c == '-' || c == ' ':
+                prefix.push(c)
+                offset += 1
+            else if c == '\\' && prefix.is_empty():
+                return .Some(.NoNewline)
+            else:
+                return .None
+        if prefix.len() < n:
+            return .None
+        content := line.slice(offset, line.len())
+        if prefix.all(fn(c): *c == ' '):
+            return .Some(.Context(content))
+        let prefix_text: string = prefix.iter().collect()
+        return .Some(.Combined(prefix_text, content))
+    match first_char(line):
+        .Some('+') => .Some(.Add(line.slice(1, line.len())))
+        .Some('-') => .Some(.Del(line.slice(1, line.len())))
+        .Some(' ') => .Some(.Context(line.slice(1, line.len())))
+        .Some('\\') => .Some(.NoNewline)
+        .None => .Some(.Context(""))
+        .Some(_) =>
+            try_parse_word_diff(line).map(fn(segments): HunkLine.WordDiff(segments))
+
+fn classify_counted_hunk_line(line: string) -> HunkLine:
+    match first_char(line):
+        .Some('+') => .Add(line.slice(1, line.len()))
+        .Some('-') => .Del(line.slice(1, line.len()))
+        .Some(' ') => .Context(line.slice(1, line.len()))
+        .Some('\\') => .NoNewline
+        .None => .Context("")
+        .Some(_) => bare_word_diff_line(line)
+
+fn bare_word_diff_line(line: string) -> HunkLine:
+    match try_parse_word_diff(line):
+        .Some(segments) => .WordDiff(segments)
+        .None => .Context(line)
+
+fn try_parse_word_diff(line: string) -> List[WordDiffSegment]?:
+    if !line.contains("[-") && !line.contains("{+"):
+        return .None
+    bytes := line.bytes().collect::[List[u8]]()
+    let mut segments: List[WordDiffSegment] = []
+    let common_start = 0
+    let i = 0
+    while i < bytes.len():
+        if i + 1 < bytes.len() && bytes[i] == 91 && bytes[i + 1] == 45:
+            match find_marker_end(&bytes, i + 2, 45, 93):
+                .Some(end) =>
+                    if i > common_start:
+                        segments.push(
+                            WordDiffSegment { kind: .Common, text: line.slice(common_start, i) },
+                        )
+                    segments.push(WordDiffSegment { kind: .Del, text: line.slice(i + 2, end) })
+                    i = end + 2
+                    common_start = i
+                    continue
+                .None => pass
+        if i + 1 < bytes.len() && bytes[i] == 123 && bytes[i + 1] == 43:
+            match find_marker_end(&bytes, i + 2, 43, 125):
+                .Some(end) =>
+                    if i > common_start:
+                        segments.push(
+                            WordDiffSegment { kind: .Common, text: line.slice(common_start, i) },
+                        )
+                    segments.push(WordDiffSegment { kind: .Add, text: line.slice(i + 2, end) })
+                    i = end + 2
+                    common_start = i
+                    continue
+                .None => pass
+        i += 1
+    if segments.is_empty():
+        return .None
+    if common_start < bytes.len():
+        segments.push(WordDiffSegment { kind: .Common, text: line.slice(common_start, line.len()) })
+    .Some(segments)
+
+fn find_marker_end(bytes: &List[u8], from: usize, close1: u8, close2: u8) -> usize?:
+    let j = from
+    while j + 1 < bytes.len():
+        if bytes[j] == close1 && bytes[j + 1] == close2:
+            return .Some(j)
+        j += 1
+    .None
+
+pub fn parse_hunk_header(line: string) -> (HunkHeader, string)?:
+    let at_count = 0
+    for c in line.chars():
+        if c != '@':
+            break
+        at_count += 1
+    if at_count < 2:
+        return .None
+    inner := line.slice(at_count, line.len())
+    let .Some(close_idx) = inner.find("@".repeat(at_count)) else:
+        return .None
+    range := inner.slice(0, close_idx).trim()
+    tail := inner.slice(close_idx + at_count, inner.len())
+    let old_last: (u32, u32)? = .None
+    let minus_count = 0
+    let new_range: (u32, u32)? = .None
+    for tok in range.split_whitespace():
+        match tok.strip_prefix("-"):
+            .Some(rest) =>
+                old_last = .Some(parse_range_pair(rest))
+                if minus_count < 255:
+                    minus_count += 1
+            .None =>
+                match tok.strip_prefix("+"):
+                    .Some(rest) => new_range = .Some(parse_range_pair(rest))
+                    .None => pass
+    let .Some((old_start, old_count)) = old_last else:
+        return .None
+    let .Some((new_start, new_count)) = new_range else:
+        return .None
+    trimmed := tail.trim()
+    let section: string? = if trimmed == "": .None else: .Some(trimmed)
+    let parent_count: u8 = 1
+    if minus_count >= 2:
+        parent_count = u8(minus_count)
+    else if at_count >= 3:
+        parent_count = u8(at_count - 1)
+    header := HunkHeader {
+        old_start: old_start,
+        old_count: old_count,
+        new_start: new_start,
+        new_count: new_count,
+        section: section,
+        parent_count: parent_count,
+    }
+    .Some((header, line))
+
+fn parse_range_pair(s: string) -> (u32, u32):
+    match s.split_once(","):
+        .Some((a, b)) => (a.parse::[u32]().unwrap_or(0), b.parse::[u32]().unwrap_or(1))
+        .None => (s.parse::[u32]().unwrap_or(0), 1)
+
+fn split_diff_git_paths(rest: string) -> (string, string):
+    match take_quoted(rest):
+        .Some((a, tail)) =>
+            b := decode_path(tail.trim_start())
+            return (strip_prefix(a), strip_prefix(b))
+        .None => pass
+    match rest.find(" \""):
+        .Some(idx) =>
+            b := decode_path(rest.slice(idx + 1, rest.len()))
+            return (strip_prefix(rest.slice(0, idx)), strip_prefix(b))
+        .None => pass
+    match symmetric_git_path(rest):
+        .Some(path) => return (path, path)
+        .None => pass
+    match rest.find(" b/"):
+        .Some(idx) =>
+            return (strip_prefix(rest.slice(0, idx)), strip_prefix(rest.slice(idx + 1, rest.len())))
+        .None => pass
+    tokens := rest.split_whitespace()
+    if tokens.len() >= 2:
+        return (strip_prefix(tokens[tokens.len() - 2]), strip_prefix(tokens[tokens.len() - 1]))
+    ("", "")
+
+fn is_char_boundary(text: string, i: usize) -> bool:
+    if i >= text.len():
+        return i == text.len()
+    for (offset, _) in text.char_indices():
+        if offset == i:
+            return true
+        if offset > i:
+            return false
+    false
+
+fn symmetric_git_path(rest: string) -> string?:
+    body := rest.strip_prefix("a/")?
+    if body.len() < 3:
+        return .None
+    len := body.len() - 3
+    if len % 2 != 0 || !is_char_boundary(body, len / 2):
+        return .None
+    path := body.slice(0, len / 2)
+    tail := body.slice(len / 2, body.len())
+    if tail.strip_prefix(" b/") == .Some(path): .Some(path) else: .None
