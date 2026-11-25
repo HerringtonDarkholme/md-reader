@@ -1,4 +1,1483 @@
-use super.common.{LexState, Tok, tok}
+## Rust, JavaScript/TypeScript, C, C++, Go and Java: one scanner with
+## per-language word tables, after the Sublime syntaxes syntect ships.
 
-pub fn lex_clike(lang: string, st: &mut LexState, line: string, out: &mut List[Tok]) -> void:
-    tok(out, line, [])
+use super.common.{
+    Cur,
+    LexState,
+    Tok,
+    in_list,
+    is_digit,
+    is_ident,
+    is_ident_start,
+    is_space,
+    is_upper,
+    tok,
+    under,
+}
+
+fn suffix(lang: string) -> string:
+    match lang:
+        "js" => "js"
+        "c++" => "c++"
+        l => l
+
+## A scope name for this language: `sc("keyword.control", "rust")`.
+fn sc(name: string, lang: string) -> string:
+    "$name.${suffix(lang)}"
+
+RUST_STORAGE_TYPES := [
+    "let",
+    "Self",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "f32",
+    "f64",
+    "bool",
+    "char",
+    "str",
+    "const",
+    "static",
+    "type",
+]
+RUST_MODIFIERS := ["pub", "mut", "ref", "move", "unsafe", "extern", "async"]
+RUST_CONTROL := [
+    "if",
+    "else",
+    "for",
+    "while",
+    "loop",
+    "match",
+    "return",
+    "break",
+    "continue",
+    "await",
+    "yield",
+]
+RUST_OTHER := ["use", "crate", "super", "where", "mod", "macro_rules"]
+RUST_SUPPORT_TYPES := ["Some", "None", "Ok", "Err"]
+
+JS_STORAGE := ["const", "let", "var", "async", "get", "set", "static"]
+JS_CONTROL_FLOW := [
+    "return",
+    "throw",
+    "await",
+    "yield",
+    "break",
+    "continue",
+    "try",
+    "catch",
+    "finally",
+]
+JS_CONTROL_LOOP := ["for", "while", "do", "of"]
+JS_CONTROL_COND := ["if", "else", "switch", "case", "default"]
+JS_IMPORT := ["import", "export", "from", "as"]
+JS_TS_TYPES := ["string", "number", "boolean", "any", "void", "never", "unknown", "object"]
+
+C_TYPES := [
+    "int",
+    "char",
+    "void",
+    "float",
+    "double",
+    "long",
+    "short",
+    "unsigned",
+    "signed",
+    "bool",
+    "auto",
+    "size_t",
+    "struct",
+    "enum",
+    "union",
+    "typedef",
+    "uint8_t",
+    "uint16_t",
+    "uint32_t",
+    "uint64_t",
+    "int8_t",
+    "int16_t",
+    "int32_t",
+    "int64_t",
+    "wchar_t",
+]
+C_MODIFIERS := ["const", "static", "extern", "volatile", "register", "inline", "restrict"]
+CPP_MODIFIERS := [
+    "public",
+    "private",
+    "protected",
+    "virtual",
+    "explicit",
+    "override",
+    "final",
+    "friend",
+    "mutable",
+    "constexpr",
+    "noexcept",
+    "default",
+]
+C_CONTROL := [
+    "for",
+    "if",
+    "else",
+    "while",
+    "do",
+    "return",
+    "switch",
+    "case",
+    "break",
+    "continue",
+    "goto",
+    "sizeof",
+]
+CPP_CONTROL := [
+    "namespace",
+    "new",
+    "delete",
+    "try",
+    "catch",
+    "throw",
+    "using",
+    "template",
+    "typename",
+    "operator",
+]
+C_STD_FUNCTIONS := [
+    "printf",
+    "fprintf",
+    "sprintf",
+    "snprintf",
+    "scanf",
+    "malloc",
+    "calloc",
+    "realloc",
+    "free",
+    "strlen",
+    "strcpy",
+    "strncpy",
+    "strcmp",
+    "strncmp",
+    "strcat",
+    "memcpy",
+    "memset",
+    "memmove",
+    "puts",
+    "putchar",
+    "getchar",
+    "fopen",
+    "fclose",
+    "fread",
+    "fwrite",
+    "fgets",
+    "fputs",
+    "exit",
+    "abort",
+    "atoi",
+    "atof",
+    "abs",
+    "assert",
+]
+
+GO_TYPES := [
+    "func",
+    "type",
+    "struct",
+    "var",
+    "const",
+    "interface",
+    "map",
+    "chan",
+    "int",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "uint",
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+    "uintptr",
+    "float32",
+    "float64",
+    "complex64",
+    "complex128",
+    "string",
+    "bool",
+    "byte",
+    "rune",
+    "error",
+    "any",
+]
+GO_CONTROL := [
+    "package",
+    "if",
+    "else",
+    "for",
+    "range",
+    "return",
+    "go",
+    "defer",
+    "break",
+    "continue",
+    "switch",
+    "case",
+    "default",
+    "select",
+    "fallthrough",
+    "goto",
+]
+GO_CONSTANTS := ["true", "false", "nil", "iota"]
+
+JAVA_MODIFIERS := [
+    "public",
+    "private",
+    "protected",
+    "static",
+    "final",
+    "abstract",
+    "synchronized",
+    "volatile",
+    "transient",
+    "native",
+    "strictfp",
+    "default",
+    "sealed",
+]
+JAVA_PRIMITIVES := [
+    "int",
+    "void",
+    "boolean",
+    "char",
+    "byte",
+    "short",
+    "long",
+    "float",
+    "double",
+    "var",
+]
+JAVA_CONTROL := [
+    "for",
+    "if",
+    "else",
+    "while",
+    "do",
+    "return",
+    "throw",
+    "try",
+    "catch",
+    "finally",
+    "switch",
+    "case",
+    "break",
+    "continue",
+    "assert",
+    "yield",
+]
+
+RUST_FORMAT_MACROS := [
+    "println!",
+    "print!",
+    "eprintln!",
+    "eprint!",
+    "format!",
+    "write!",
+    "writeln!",
+    "panic!",
+    "assert!",
+    "assert_eq!",
+    "assert_ne!",
+    "debug_assert!",
+    "unreachable!",
+    "todo!",
+    "unimplemented!",
+    "format_args!",
+]
+
+fn has_class_context(lang: string) -> bool:
+    lang == "java" || lang == "c++" || lang == "js"
+
+## Everything the scanner tracks within one line, on top of `LexState`.
+struct Line:
+    lang: string
+    prev: string = "" # the previous significant token
+    prev2: string = "" # the one before it
+    pending: string = "" # a declaration whose name or body comes next
+    in_params: bool = false # inside a function signature's parentheses
+    param_depth: i32 = 0
+    expect_param: bool = true # the next identifier in the parameters is a name
+    macro_string: bool = false # the string is a format macro's template
+    in_struct: bool = false # directly inside a struct body
+
+fn ctx_of(st: &LexState) -> List[string]:
+    st.context
+
+fn push_class(st: &mut LexState, lang: string) -> void:
+    push_context(st, sc("meta.class", lang))
+
+## Open a context that starts with the next `{`.
+fn push_context(st: &mut LexState, scope: string) -> void:
+    st.context.push(scope)
+    st.depths.push(-1)
+
+fn in_struct_body(st: &LexState) -> bool:
+    n := st.depths.len()
+    n > 0 && st.context[n - 1].starts_with("meta.struct") && st.depth == st.depths[n - 1] + 1
+
+## Close a class context whose body has ended.
+fn pop_class_if_done(st: &mut LexState) -> void:
+    while !st.depths.is_empty():
+        last := st.depths.len() - 1
+        if st.depths[last] >= 0 && st.depth <= st.depths[last]:
+            _ := st.depths.pop()
+            _ := st.context.pop()
+        else:
+            break
+
+fn number(cur: &mut Cur, lang: string, ctx: &List[string], out: &mut List[Tok]) -> void:
+    start := cur.pos
+    let hex = false
+    if cur.peek() == '0' && (cur.peek(1) == 'x' || cur.peek(1) == 'X'):
+        cur.pos += 2
+        hex = true
+        while is_ident(cur.peek()) && (cur.peek().to_digit(16).is_some() || cur.peek() == '_'):
+            cur.pos += 1
+    else:
+        while is_digit(cur.peek()) || cur.peek() == '_':
+            cur.pos += 1
+    let float = false
+    if !hex && cur.peek() == '.' && is_digit(cur.peek(1)):
+        float = true
+        cur.pos += 1
+        while is_digit(cur.peek()) || cur.peek() == '_':
+            cur.pos += 1
+    if (
+        !hex
+        && (cur.peek() == 'e' || cur.peek() == 'E')
+        && (
+            is_digit(cur.peek(1))
+            || ((cur.peek(1) == '-' || cur.peek(1) == '+') && is_digit(cur.peek(2)))
+        )
+    ):
+        float = true
+        cur.pos += 2
+        while is_digit(cur.peek()):
+            cur.pos += 1
+    body := cur.text(start, cur.pos)
+    kind := match lang:
+        "rust" =>
+            if hex:
+                "constant.numeric.integer.hexadecimal.rust"
+            else if float:
+                "constant.numeric.float.rust"
+            else:
+                "constant.numeric.integer.decimal.rust"
+        "go" =>
+            if hex:
+                "constant.numeric.integer.hexadecimal.go"
+            else if float:
+                "constant.numeric.float.decimal.go"
+            else:
+                "constant.numeric.integer.decimal.go"
+        "java" =>
+            if hex:
+                "constant.numeric.integer.hexadecimal.java"
+            else if float:
+                "constant.numeric.float.decimal.java"
+            else:
+                "constant.numeric.integer.decimal.java"
+        _ => sc("constant.numeric", lang)
+    tok(out, body, under(ctx, [kind]))
+    if is_ident_start(cur.peek()):
+        unit := cur.ident()
+        unit_scope := if lang == "rust": "storage.type.numeric.rust" else: kind
+        tok(out, unit, under(ctx, [unit_scope]))
+
+## A string body up to `close`; true when it closed on this line.
+fn string_body(
+    cur: &mut Cur,
+    lang: string,
+    close: string,
+    scope: string,
+    ctx: &List[string],
+    placeholders: bool,
+    out: &mut List[Tok],
+) -> bool:
+    inner := under(ctx, [scope])
+    let start = cur.pos
+    while !cur.done():
+        if cur.starts(close):
+            tok(out, cur.text(start, cur.pos), inner)
+            tok(
+                out,
+                cur.take(close.len()),
+                under(&inner, [sc("punctuation.definition.string.end", lang)]),
+            )
+            return true
+        c := cur.peek()
+        if c == '\\' && close != "`" || (c == '\\' && lang == "js"):
+            if close == "\"#" || (lang == "go" && close == "`"):
+                cur.pos += 1
+                continue
+            tok(out, cur.text(start, cur.pos), inner)
+            tok(out, cur.take(2), under(&inner, [sc("constant.character.escape", lang)]))
+            start = cur.pos
+            continue
+        if lang == "js" && close == "`" && cur.starts("\${"):
+            tok(out, cur.text(start, cur.pos), inner)
+            tok(
+                out,
+                cur.take(2),
+                under(
+                    ctx,
+                    [
+                        "meta.template.expression.js",
+                        "punctuation.definition.template-expression.begin.js",
+                    ],
+                ),
+            )
+            expr_start := cur.pos
+            while !cur.done() && cur.peek() != '}':
+                cur.pos += 1
+            expr := cur.text(expr_start, cur.pos)
+            if (
+                is_ident_start(expr.chars().next().unwrap_or(' '))
+                && expr.chars().all(fn(ch): is_ident(*ch))
+            ):
+                tok(
+                    out,
+                    expr,
+                    under(ctx, ["meta.template.expression.js", "variable.other.readwrite.js"]),
+                )
+            else:
+                tok(out, expr, under(ctx, ["meta.template.expression.js"]))
+            if !cur.done():
+                tok(
+                    out,
+                    cur.take(1),
+                    under(
+                        ctx,
+                        [
+                            "meta.template.expression.js",
+                            "punctuation.definition.template-expression.end.js",
+                        ],
+                    ),
+                )
+            start = cur.pos
+            continue
+        if placeholders && lang == "rust" && c == '{':
+            if cur.peek(1) == '{':
+                cur.pos += 2
+                continue
+            tok(out, cur.text(start, cur.pos), inner)
+            p_start := cur.pos
+            while !cur.done() && cur.peek() != '}':
+                cur.pos += 1
+            if !cur.done():
+                cur.pos += 1
+            tok(out, cur.text(p_start, cur.pos), under(&inner, ["constant.other.placeholder.rust"]))
+            start = cur.pos
+            continue
+        if placeholders && (lang == "c" || lang == "c++") && c == '%':
+            let j = cur.pos + 1
+            while j < cur.chars.len() && "-+ #0123456789.lhzjt".contains(cur.chars[j].to_string()):
+                j += 1
+            if j < cur.chars.len() && "diouxXeEfFgGaAcspn%".contains(cur.chars[j].to_string()):
+                tok(out, cur.text(start, cur.pos), inner)
+                tok(
+                    out,
+                    cur.text(cur.pos, j + 1),
+                    under(&inner, [sc("constant.other.placeholder", lang)]),
+                )
+                cur.pos = j + 1
+                start = cur.pos
+                continue
+        cur.pos += 1
+    tok(out, cur.text(start, cur.pos), inner)
+    false
+
+## The scope of an operator, by language.
+fn operator_scope(op: string, lang: string) -> string:
+    if lang == "rust":
+        return match op:
+            "->" => "punctuation.separator.rust"
+            _ => "keyword.operator.rust"
+    if lang == "go":
+        return match op:
+            ":=" => "keyword.operator.initialize.go"
+            "=" => "keyword.operator.assignment.go"
+            _ => "keyword.operator.go"
+    kind := match op:
+        "=" => "keyword.operator.assignment"
+        "+=" => "keyword.operator.assignment.augmented"
+        "-=" => "keyword.operator.assignment.augmented"
+        "*=" => "keyword.operator.assignment.augmented"
+        "/=" => "keyword.operator.assignment.augmented"
+        "%=" => "keyword.operator.assignment.augmented"
+        "|=" => "keyword.operator.assignment.augmented"
+        "&=" => "keyword.operator.assignment.augmented"
+        "+" => "keyword.operator.arithmetic"
+        "-" => "keyword.operator.arithmetic"
+        "*" => "keyword.operator.arithmetic"
+        "/" => "keyword.operator.arithmetic"
+        "%" => "keyword.operator.arithmetic"
+        "++" =>
+            if lang == "java":
+                "keyword.operator.increment-decrement"
+            else:
+                "keyword.operator.arithmetic"
+        "--" =>
+            if lang == "java":
+                "keyword.operator.increment-decrement"
+            else:
+                "keyword.operator.arithmetic"
+        "<" =>
+            if lang == "js": "keyword.operator.relational" else: "keyword.operator.comparison"
+        ">" =>
+            if lang == "js": "keyword.operator.relational" else: "keyword.operator.comparison"
+        "<=" =>
+            if lang == "js": "keyword.operator.relational" else: "keyword.operator.comparison"
+        ">=" =>
+            if lang == "js": "keyword.operator.relational" else: "keyword.operator.comparison"
+        "==" => "keyword.operator.comparison"
+        "!=" => "keyword.operator.comparison"
+        "===" => "keyword.operator.comparison"
+        "!==" => "keyword.operator.comparison"
+        "&&" => "keyword.operator.logical"
+        "||" => "keyword.operator.logical"
+        "!" => "keyword.operator.logical"
+        "??" => "keyword.operator.logical"
+        "&" => "keyword.operator.bitwise"
+        "|" => "keyword.operator.bitwise"
+        "^" => "keyword.operator.bitwise"
+        "~" => "keyword.operator.bitwise"
+        "<<" => "keyword.operator.bitwise"
+        ">>" => "keyword.operator.bitwise"
+        "?" => "keyword.operator.ternary"
+        "..." => "keyword.operator.spread"
+        "->" => "punctuation.accessor"
+        _ => "keyword.operator"
+    sc(kind, lang)
+
+OPERATOR_CHARS := "=+-*/%<>!&|^~?."
+
+fn is_op_char(c: char) -> bool:
+    c != '\u{0}' && OPERATOR_CHARS.contains(c.to_string())
+
+## Longest operator at the cursor.
+fn take_operator(cur: &mut Cur, lang: string) -> string:
+    for op in [
+        "===",
+        "!==",
+        "...",
+        "<<=",
+        ">>=",
+        "=>",
+        "->",
+        "::",
+        "==",
+        "!=",
+        "<=",
+        ">=",
+        "&&",
+        "||",
+        "++",
+        "--",
+        "+=",
+        "-=",
+        "*=",
+        "/=",
+        "%=",
+        "|=",
+        "&=",
+        "^=",
+        "<<",
+        ">>",
+        ":=",
+        "..",
+        "??",
+    ]:
+        if cur.starts(op):
+            if op == ":=" && lang != "go":
+                continue
+            if op == ".." && lang != "rust":
+                continue
+            if (op == "<<" || op == ">>") && lang == "rust":
+                continue
+            return cur.take(op.len())
+    cur.take(1)
+
+## The scope of a word in a language, given what surrounds it, or `.None`
+## for a plain identifier that the caller classifies.
+fn keyword_scope(word: string, lang: string) -> string?:
+    match lang:
+        "rust" =>
+            if word == "fn":
+                return .Some("storage.type.function.rust")
+            if word == "struct":
+                return .Some("storage.type.struct.rust")
+            if word == "enum":
+                return .Some("storage.type.enum.rust")
+            if word == "impl":
+                return .Some("storage.type.impl.rust")
+            if word == "trait":
+                return .Some("storage.type.trait.rust")
+            if word == "in" || word == "as":
+                return .Some("keyword.operator.rust")
+            if word == "true" || word == "false":
+                return .Some("constant.language.rust")
+            if word == "self":
+                return .Some("variable.language.rust")
+            if in_list(word, &RUST_STORAGE_TYPES):
+                return .Some("storage.type.rust")
+            if in_list(word, &RUST_MODIFIERS):
+                return .Some("storage.modifier.rust")
+            if in_list(word, &RUST_CONTROL):
+                return .Some("keyword.control.rust")
+            if in_list(word, &RUST_OTHER):
+                return .Some("keyword.other.rust")
+            if in_list(word, &RUST_SUPPORT_TYPES):
+                return .Some("support.type.rust")
+            .None
+        "js" =>
+            if word == "function":
+                return .Some("storage.type.function.js")
+            if word == "class":
+                return .Some("storage.type.class.js")
+            if word == "extends":
+                return .Some("storage.modifier.extends.js")
+            if word == "new":
+                return .Some("keyword.operator.word.new.js")
+            if word == "this":
+                return .Some("variable.language.this.js")
+            if word == "super":
+                return .Some("support.function.js")
+            if word == "true":
+                return .Some("constant.language.boolean.true.js")
+            if word == "false":
+                return .Some("constant.language.boolean.false.js")
+            if word == "null":
+                return .Some("constant.language.null.js")
+            if word == "undefined":
+                return .Some("constant.language.undefined.js")
+            if (
+                word == "typeof"
+                || word == "instanceof"
+                || word == "in"
+                || word == "delete"
+                || word == "void"
+            ):
+                return .Some("keyword.operator.js")
+            if in_list(word, &JS_STORAGE):
+                return .Some("storage.type.js")
+            if in_list(word, &JS_CONTROL_FLOW):
+                return .Some("keyword.control.flow.js")
+            if in_list(word, &JS_CONTROL_LOOP):
+                return .Some("keyword.control.loop.js")
+            if in_list(word, &JS_CONTROL_COND):
+                return .Some("keyword.control.conditional.js")
+            if in_list(word, &JS_IMPORT):
+                return .Some("keyword.control.import-export.js")
+            .None
+        "go" =>
+            if word == "import":
+                return .Some("keyword.control.import.go")
+            if in_list(word, &GO_CONSTANTS):
+                return .Some("constant.language.go")
+            if in_list(word, &GO_TYPES):
+                return .Some("storage.type.go")
+            if in_list(word, &GO_CONTROL):
+                return .Some("keyword.control.go")
+            .None
+        "java" =>
+            if word == "package":
+                return .Some("keyword.other.package.java")
+            if word == "import":
+                return .Some("keyword.other.import.java")
+            if word == "class" || word == "interface" || word == "enum" || word == "record":
+                return .Some("storage.type.java")
+            if word == "extends":
+                return .Some("keyword.declaration.extends.java")
+            if word == "implements":
+                return .Some("keyword.declaration.implements.java")
+            if word == "new":
+                return .Some("keyword.other.storage.new.java")
+            if word == "this" || word == "super":
+                return .Some("variable.language.java")
+            if word == "true" || word == "false" || word == "null":
+                return .Some("constant.language.java")
+            if in_list(word, &JAVA_MODIFIERS):
+                return .Some("storage.modifier.java")
+            if in_list(word, &JAVA_PRIMITIVES):
+                return .Some("storage.type.primitive.java")
+            if in_list(word, &JAVA_CONTROL):
+                return .Some("keyword.control.java")
+            .None
+        _ =>
+            cpp := lang == "c++"
+            if word == "true" || word == "false" || word == "NULL" || word == "nullptr":
+                return .Some(sc("constant.language", lang))
+            if cpp && word == "class":
+                return .Some("storage.type.c++")
+            if cpp && word == "this":
+                return .Some("variable.language.c++")
+            if cpp && in_list(word, &CPP_MODIFIERS):
+                return .Some("storage.modifier.c++")
+            if cpp && in_list(word, &CPP_CONTROL):
+                return .Some("keyword.control.c++")
+            if in_list(word, &C_TYPES):
+                return .Some("storage.type.c")
+            if in_list(word, &C_MODIFIERS):
+                return .Some(sc("storage.modifier", lang))
+            if in_list(word, &C_CONTROL):
+                return .Some(sc("keyword.control", lang))
+            .None
+
+fn is_all_caps(word: string) -> bool:
+    let letters = 0
+    for c in word.chars():
+        if c.is_alphabetic():
+            if !c.is_uppercase():
+                return false
+            letters += 1
+        else if !is_digit(c) && c != '_':
+            return false
+    letters > 0 && word.len() > 1
+
+## Scope for a plain identifier, from its neighbors.
+fn ident_scope(word: string, lang: string, cur: &Cur, line: &Line) -> string?:
+    after := cur.next_nonspace(cur.pos)
+    call := after == '('
+    member := line.prev == "."
+    path := cur.peek() == ':' && cur.peek(1) == ':'
+    match lang:
+        "rust" =>
+            if cur.peek() == '!' && cur.peek(1) != '=':
+                return .Some("support.macro.rust")
+            if line.prev == "#[" || (line.prev == "[" && line.prev2 == "#"):
+                return .Some("variable.annotation.rust")
+            if line.pending == "fn":
+                return .Some("entity.name.function.rust")
+            if line.in_struct && cur.peek() == ':' && cur.peek(1) != ':':
+                return .Some("variable.other.member.rust")
+            if line.pending == "struct" || line.pending == "enum" || line.pending == "trait":
+                return .Some("entity.name.struct.rust")
+            if line.pending == "impl":
+                return .Some("entity.name.impl.rust")
+            if line.in_params && cur.peek() == ':' && cur.peek(1) != ':':
+                return .Some("variable.parameter.rust")
+            if member && call:
+                return .Some("support.function.rust")
+            if path:
+                return .Some("meta.path.rust")
+            if call && !is_upper(word.chars().next().unwrap_or('a')):
+                return .Some("variable.function.rust")
+            if is_all_caps(word):
+                return .Some("constant.other.rust")
+            .None
+        "js" =>
+            if line.pending == "function":
+                return .Some("entity.name.function.js")
+            if line.pending == "class":
+                return .Some("entity.name.class.js")
+            if line.pending == "extends":
+                return .Some("entity.other.inherited-class.js")
+            if line.in_params && line.expect_param:
+                return .Some("variable.parameter.function.js")
+            if word == "console" && cur.peek() == '.':
+                return .Some("support.type.object.console.js")
+            if member && line.prev2 == "console":
+                return .Some("support.function.console.js")
+            if call:
+                return .Some("variable.function.js")
+            if member:
+                return .Some("meta.property.object.js")
+            if after == ':' && line.prev != "?":
+                return .Some("meta.object-literal.key.js")
+            .Some("variable.other.readwrite.js")
+        "go" =>
+            if line.in_params && line.expect_param:
+                return .Some(
+                    if line.pending == "func":
+                        "variable.parameter.receiver.go"
+                    else:
+                        "variable.parameter.go"
+                )
+            if line.pending == "func":
+                return .Some("entity.name.function.go")
+            if (
+                line.in_struct
+                && (after == ',' || is_ident_start(after))
+                && (line.prev == "" || line.prev == ",")
+            ):
+                return .Some("variable.other.member.go")
+            if line.pending == "type":
+                return .Some("entity.name.type.go")
+            if call:
+                return .Some("variable.function.go")
+            if member:
+                return .Some("variable.other.member.go")
+            if line.prev == "var" || line.prev == "const" || cur.starts(" :=") || cur.starts(":="):
+                return .Some("variable.other.go")
+            .None
+        "java" =>
+            if line.pending == "class":
+                return .Some("entity.name.class.java")
+            if line.pending == "extends":
+                return .Some("entity.other.inherited-class.java")
+            if line.prev == "@":
+                return .Some("variable.annotation.java")
+            if call && (line.prev == "new"):
+                return .Some("support.class.java")
+            if (
+                call
+                && !member
+                && line.prev2 != "."
+                && (is_type_like(line.prev) || is_java_type(line.prev))
+            ):
+                return .Some("entity.name.function.java")
+            if call:
+                return .Some("variable.function.java")
+            if is_all_caps(word) && line.prev != ".":
+                if is_java_type(line.prev) || is_type_like(line.prev):
+                    return .Some("entity.name.constant.java")
+                return .Some("constant.other.java")
+            if is_upper(word.chars().next().unwrap_or('a')):
+                return .Some("support.class.java")
+            .None
+        _ =>
+            cpp := lang == "c++"
+            if cpp && line.pending == "class":
+                return .Some("entity.name.class.c++")
+            if cpp && line.pending == "namespace":
+                return .Some("entity.name.namespace.c++")
+            if line.pending == "#define":
+                return .Some("entity.name.constant.preprocessor.c")
+            if call && in_list(word, &C_STD_FUNCTIONS):
+                return .Some("support.function.C99.c")
+            if call && (path || line.prev == "::"):
+                return .Some(sc("variable.function", lang))
+            if path && line.prev != "::" && after == ':':
+                return .None
+            if call && (is_c_type(line.prev) || line.prev == "*" || line.prev == "~"):
+                return .Some(sc("entity.name.function", lang))
+            if call:
+                return .Some(sc("variable.function", lang))
+            if (
+                line.in_params
+                && (cur.next_nonspace(cur.pos) == ',' || cur.next_nonspace(cur.pos) == ')')
+            ):
+                return .Some(sc("variable.parameter", lang))
+            .None
+
+fn is_c_type(word: string) -> bool:
+    in_list(word, &C_TYPES) || word == "const" || word == "static" || word == "inline"
+
+fn is_java_type(word: string) -> bool:
+    in_list(word, &JAVA_PRIMITIVES)
+
+fn is_type_like(word: string) -> bool:
+    word.len() > 0 && is_upper(word.chars().next().unwrap_or('a')) && word != "@"
+
+## Scope of a punctuation character.
+fn punct_scope(c: char, lang: string, line: &Line) -> string:
+    match lang:
+        "rust" =>
+            match c:
+                '(' => "punctuation.section.group.begin.rust"
+                ')' => "punctuation.section.group.end.rust"
+                '{' => "punctuation.section.block.begin.rust"
+                '}' => "punctuation.section.block.end.rust"
+                '[' => "punctuation.section.group.begin.rust"
+                ']' => "punctuation.section.group.end.rust"
+                ';' => "punctuation.terminator.rust"
+                ',' => "punctuation.separator.rust"
+                ':' => "punctuation.separator.rust"
+                '#' => "punctuation.definition.annotation.rust"
+                _ => "punctuation.rust"
+        "js" =>
+            match c:
+                '(' => "punctuation.section.group.js"
+                ')' => "punctuation.section.group.js"
+                '{' => "punctuation.section.block.js"
+                '}' => "punctuation.section.block.js"
+                '[' => "punctuation.section.brackets.js"
+                ']' => "punctuation.section.brackets.js"
+                ';' => "punctuation.terminator.statement.js"
+                ',' => "punctuation.separator.comma.js"
+                ':' => "punctuation.separator.key-value.js"
+                _ => "punctuation.js"
+        "go" =>
+            match c:
+                '(' => "punctuation.definition.group.begin.go"
+                ')' => "punctuation.definition.group.end.go"
+                '{' => "punctuation.definition.block.begin.go"
+                '}' => "punctuation.definition.block.end.go"
+                '[' => "punctuation.definition.brackets.begin.go"
+                ']' => "punctuation.definition.brackets.end.go"
+                ';' => "punctuation.terminator.go"
+                ',' => "punctuation.separator.go"
+                ':' => "punctuation.separator.go"
+                _ => "punctuation.go"
+        "java" =>
+            match c:
+                '(' => "punctuation.section.parens.begin.java"
+                ')' => "punctuation.section.parens.end.java"
+                '{' => "punctuation.section.block.begin.java"
+                '}' => "punctuation.section.block.end.java"
+                '[' => "punctuation.section.brackets.begin.java"
+                ']' => "punctuation.section.brackets.end.java"
+                ';' => "punctuation.terminator.java"
+                ',' => "punctuation.separator.comma.java"
+                ':' => "punctuation.separator.java"
+                '@' => "punctuation.definition.annotation.java"
+                _ => "punctuation.java"
+        _ =>
+            match c:
+                '(' => sc("punctuation.section.group.begin", lang)
+                ')' => sc("punctuation.section.group.end", lang)
+                '{' => sc("punctuation.section.block.begin", lang)
+                '}' => sc("punctuation.section.block.end", lang)
+                '[' => sc("punctuation.section.brackets.begin", lang)
+                ']' => sc("punctuation.section.brackets.end", lang)
+                ';' => sc("punctuation.terminator", lang)
+                ',' => sc("punctuation.separator", lang)
+                ':' =>
+                    if (
+                        lang == "c++"
+                        && (
+                            line.prev == "public"
+                            || line.prev == "private"
+                            || line.prev == "protected"
+                        )
+                    ):
+                        "punctuation.section.class.c++"
+                    else:
+                        sc("punctuation.separator", lang)
+                _ => sc("punctuation", lang)
+
+## Words that, before `class`, belong to the class declaration.
+fn class_ahead(cur: &Cur, lang: string) -> bool:
+    let i = cur.pos
+    while i < cur.chars.len():
+        while i < cur.chars.len() && is_space(cur.chars[i]):
+            i += 1
+        let j = i
+        while j < cur.chars.len() && is_ident(cur.chars[j]):
+            j += 1
+        if j == i:
+            return false
+        word := cur.text(i, j)
+        if (
+            word == "class"
+            || (lang == "java" && (word == "interface" || word == "enum" || word == "record"))
+        ):
+            return true
+        modifier := if lang == "java":
+            in_list(word, &JAVA_MODIFIERS)
+        else if lang == "js":
+            word == "export" || word == "default"
+        else:
+            false
+        if !modifier:
+            return false
+        i = j
+    false
+
+## A comment starting at the cursor (`//` or `/*`); returns whether a block
+## comment stays open.
+fn comment(cur: &mut Cur, lang: string, ctx: &List[string], out: &mut List[Tok]) -> bool:
+    comment_lang := if lang == "c++": "c" else: lang
+    if cur.starts("//"):
+        doc := lang == "rust" && (cur.starts("///") || cur.starts("//!"))
+        kind := if doc:
+            "comment.line.documentation.rust"
+        else:
+            sc("comment.line.double-slash", comment_lang)
+        marker := if doc: cur.take(3) else: cur.take(2)
+        tok(out, marker, under(ctx, [kind, sc("punctuation.definition.comment", comment_lang)]))
+        tok(out, cur.take_rest(), under(ctx, [kind]))
+        return false
+    kind := sc("comment.block", comment_lang)
+    tok(out, cur.take(2), under(ctx, [kind, sc("punctuation.definition.comment", comment_lang)]))
+    block_rest(cur, comment_lang, ctx, out)
+
+## The rest of a block comment; true when it is still open at the line end.
+fn block_rest(cur: &mut Cur, comment_lang: string, ctx: &List[string], out: &mut List[Tok]) -> bool:
+    kind := sc("comment.block", comment_lang)
+    start := cur.pos
+    while !cur.done():
+        if cur.starts("*/"):
+            tok(out, cur.text(start, cur.pos), under(ctx, [kind]))
+            tok(
+                out,
+                cur.take(2),
+                under(ctx, [kind, sc("punctuation.definition.comment", comment_lang)]),
+            )
+            return false
+        cur.pos += 1
+    tok(out, cur.text(start, cur.pos), under(ctx, [kind]))
+    true
+
+## C and C++ preprocessor lines.
+fn preprocessor(cur: &mut Cur, lang: string, out: &mut List[Tok], line: &mut Line) -> void:
+    start := cur.pos
+    cur.pos += 1
+    _ := cur.spaces()
+    directive := cur.ident()
+    full := cur.text(start, cur.pos)
+    match directive:
+        "include" =>
+            tok(out, full, [sc("keyword.control.import.include", lang)])
+            tok(out, cur.spaces(), [])
+            if cur.peek() == '<' || cur.peek() == '"':
+                close := if cur.peek() == '<': ">" else: "\""
+                kind := if close == ">":
+                    sc("string.quoted.other.lt-gt.include", lang)
+                else:
+                    sc("string.quoted.double.include", lang)
+                tok(out, cur.take(1), [kind, sc("punctuation.definition.string.begin", lang)])
+                s := cur.pos
+                while !cur.done() && !cur.starts(close):
+                    cur.pos += 1
+                tok(out, cur.text(s, cur.pos), [kind])
+                tok(out, cur.take(1), [kind, sc("punctuation.definition.string.end", lang)])
+        "define" =>
+            tok(out, full, [sc("keyword.control.import.define", lang)])
+            line.pending = "#define"
+        _ => tok(out, full, [sc("keyword.control.import", lang)])
+
+pub fn lex_clike(lang: string, st: &mut LexState, text: string, out: &mut List[Tok]) -> void:
+    let mut cur = Cur::new(text)
+    let mut line = Line { lang: lang }
+    comment_lang := if lang == "c++": "c" else: lang
+    # Constructs left open on the previous line.
+    if st.mode == "block":
+        ctx := st.context
+        if block_rest(&mut cur, comment_lang, &ctx, out):
+            return
+        st.mode = ""
+    else if st.mode == "string":
+        ctx := st.context
+        if !string_body(
+            &mut cur,
+            lang,
+            st.arg,
+            if lang == "js": "string.template.js" else: sc("string.quoted.double", lang),
+            &ctx,
+            false,
+            out,
+        ):
+            return
+        st.mode = ""
+    line.pending = if st.flag: "params" else: ""
+    line.in_params = st.flag
+    line.param_depth = if st.flag: 1 else: 0
+    if has_class_context(lang) && class_ahead(&cur, lang):
+        push_class(st, lang)
+    while !cur.done():
+        ctx := st.context
+        c := cur.peek()
+        if is_space(c):
+            tok(out, cur.spaces(), ctx)
+            continue
+        if cur.starts("//") || cur.starts("/*"):
+            if comment(&mut cur, lang, &ctx, out):
+                st.mode = "block"
+                return
+            continue
+        if c == '#' && (lang == "c" || lang == "c++") && line.prev == "":
+            preprocessor(&mut cur, lang, out, &mut line)
+            continue
+        if c == '"' || (c == '\'' && lang == "js") || (c == '`' && (lang == "js" || lang == "go")):
+            close := c.to_string()
+            kind := match c:
+                '"' => sc("string.quoted.double", lang)
+                '\'' => "string.quoted.single.js"
+                _ =>
+                    if lang == "js": "string.template.js" else: "string.quoted.raw.go"
+            str_lang := if lang == "c++": "c" else: lang
+            begin := if c == '`' && lang == "js":
+                "punctuation.definition.string.template.begin.js"
+            else:
+                sc("punctuation.definition.string.begin", str_lang)
+            tok(out, cur.take(1), under(&ctx, [kind, begin]))
+            placeholders := (lang == "rust" && line.macro_string) || lang == "c" || lang == "c++"
+            if !string_body(&mut cur, str_lang, close, kind, &ctx, placeholders, out):
+                if c == '`' || lang == "rust":
+                    st.mode = "string"
+                    st.arg = close
+                    return
+            line.prev2 = line.prev
+            line.prev = "\"str"
+            continue
+        if (
+            lang == "rust"
+            && c == 'r'
+            && (cur.peek(1) == '"' || (cur.peek(1) == '#' && cur.peek(2) == '"'))
+        ):
+            hashes := if cur.peek(1) == '#': 1 else: 0
+            kind := "string.quoted.double.raw.rust"
+            tok(out, cur.take(1), under(&ctx, ["storage.type.string.rust"]))
+            tok(out, cur.take(1 + hashes), under(&ctx, [kind]))
+            close := if hashes == 1: "\"#" else: "\""
+            _ := string_body(&mut cur, lang, close, kind, &ctx, false, out)
+            line.prev = "\"str"
+            continue
+        if c == '\'' && lang != "js":
+            # a character literal, or a Rust lifetime
+            if lang == "rust" && is_ident_start(cur.peek(1)) && cur.peek(2) != '\'':
+                start := cur.pos
+                cur.pos += 1
+                _ := cur.ident()
+                tok(out, cur.text(start, cur.pos), under(&ctx, ["storage.modifier.lifetime.rust"]))
+                continue
+            kind := if lang == "go":
+                "string.quoted.rune.go"
+            else:
+                sc("string.quoted.single", if lang == "c++": "c" else: lang)
+            str_lang := if lang == "c++": "c" else: lang
+            tok(
+                out,
+                cur.take(1),
+                under(&ctx, [kind, sc("punctuation.definition.string.begin", str_lang)]),
+            )
+            _ := string_body(&mut cur, str_lang, "'", kind, &ctx, false, out)
+            line.prev = "\"str"
+            continue
+        if is_digit(c) || (c == '.' && is_digit(cur.peek(1)) && line.prev != "."):
+            number(&mut cur, lang, &ctx, out)
+            line.prev2 = line.prev
+            line.prev = "0"
+            continue
+        if lang == "c++" && (is_ident_start(c) || (c == '~' && is_ident_start(cur.peek(1)))):
+            # `std::move(` and `app::Widget(` color as one name; so does `~Widget(`
+            let j = cur.pos
+            if c == '~':
+                j += 1
+            let qualified = false
+            while true:
+                while j < cur.chars.len() && is_ident(cur.chars[j]):
+                    j += 1
+                if cur.at(j) == ':' && cur.at(j + 1) == ':' && is_ident_start(cur.at(j + 2)):
+                    j += 2
+                    qualified = true
+                    continue
+                break
+            if (qualified || c == '~') && cur.next_nonspace(j) == '(':
+                name := cur.text(cur.pos, j)
+                scope := if c == '~':
+                    "entity.name.function.destructor.c++"
+                else:
+                    "variable.function.c++"
+                cur.pos = j
+                tok(out, name, under(&ctx, [scope]))
+                line.prev2 = line.prev
+                line.prev = name
+                if c == '~':
+                    line.pending = "params"
+                continue
+        if is_ident_start(c) || c == '$':
+            start := cur.pos
+            while is_ident(cur.peek()) || cur.peek() == '$':
+                cur.pos += 1
+            word := cur.text(start, cur.pos)
+            if (
+                lang == "rust"
+                && cur.peek() == '!'
+                && cur.peek(1) != '='
+                && keyword_scope(word, lang).is_none()
+            ):
+                cur.pos += 1
+                tok(out, word + "!", under(&ctx, ["support.macro.rust"]))
+                line.macro_string = in_list(word + "!", &RUST_FORMAT_MACROS)
+                line.prev2 = line.prev
+                line.prev = word + "!"
+                continue
+            if lang == "java" && (line.prev == "import" || line.prev == "package"):
+                while is_ident(cur.peek()) || cur.peek() == '.' || cur.peek() == '*':
+                    cur.pos += 1
+                path_scope := if line.prev == "import":
+                    "support.class.import.java"
+                else:
+                    "support.other.package.java"
+                tok(out, cur.text(start, cur.pos), under(&ctx, [path_scope]))
+                line.prev2 = line.prev
+                line.prev = word
+                continue
+            line.in_struct = in_struct_body(st)
+            let scope = keyword_scope(word, lang)
+            # words that are only keywords in some positions
+            if lang == "c++" && word == "default" && line.prev != "=":
+                scope = .Some("keyword.control.c++")
+            if (
+                lang == "js"
+                && (word == "get" || word == "set" || word == "static" || word == "async")
+                && cur.next_nonspace(cur.pos) == '('
+            ):
+                scope = .None
+            if (
+                (lang == "js" || lang == "java" || lang == "go")
+                && line.prev == "."
+                && scope.is_some()
+                && !(lang == "js" && word == "prototype")
+            ):
+                scope = .None
+            if scope.is_none():
+                scope = ident_scope(word, lang, &cur, &line)
+                # a function name or parameter ends the pending declaration
+            if lang == "c++" && line.prev == "~" && cur.next_nonspace(cur.pos) == '(':
+                scope = .Some("entity.name.function.destructor.c++")
+            in_class := !st.context.is_empty()
+            if lang == "c++" && in_class && cur.next_nonspace(cur.pos) == '(' && st.arg == word:
+                scope = .Some("entity.name.function.constructor.c++")
+            if (
+                lang == "js"
+                && in_class
+                && st.depths.len() > 0
+                && st.depth == st.depths[st.depths.len() - 1] + 1
+                && cur.next_nonspace(cur.pos) == '('
+                && line.prev != "."
+            ):
+                scope = .Some("entity.name.function.js")
+            if (
+                (lang == "c" || lang == "c++")
+                && line.prev == ":"
+                && cur.next_nonspace(cur.pos) == '('
+            ):
+                scope = .Some("variable.other.readwrite.member.c++")
+            match scope:
+                .Some(s) =>
+                    if (lang == "c" || lang == "c++") && s.starts_with("entity.name.function"):
+                        line.pending = "cparams"
+                    if lang == "js" && (s == "entity.name.function.js"):
+                        tok(out, word, under(&ctx, ["meta.function.declaration.js", s]))
+                    else if lang == "js" && line.pending == "fnvar":
+                        tok(
+                            out,
+                            word,
+                            under(
+                                &ctx,
+                                [
+                                    "meta.function.declaration.js",
+                                    "variable.other.readwrite.js",
+                                    "entity.name.function.js",
+                                ],
+                            ),
+                        )
+                    else:
+                        tok(out, word, under(&ctx, [s]))
+                .None => tok(out, word, ctx)
+            # declarations whose name comes next
+            if (
+                line.pending == "fn"
+                || line.pending == "function"
+                || line.pending == "func"
+                || line.pending == "class"
+                || line.pending == "struct"
+                || line.pending == "enum"
+                || line.pending == "trait"
+                || line.pending == "impl"
+                || line.pending == "namespace"
+                || line.pending == "#define"
+                || line.pending == "type"
+                || line.pending == "extends"
+                || line.pending == "fnvar"
+            ):
+                if line.pending == "class" && lang == "c++":
+                    st.arg = word
+                line.pending = if (
+                    line.pending == "fn"
+                    || line.pending == "function"
+                    || line.pending == "func"
+                ):
+                    "params"
+                else:
+                    ""
+            if line.in_params:
+                line.expect_param = false
+            match word:
+                "fn" =>
+                    line.pending = if lang == "rust": "fn" else: line.pending
+                "function" =>
+                    line.pending = if lang == "js": "function" else: line.pending
+                "func" =>
+                    if lang == "go":
+                        line.pending = if cur.next_nonspace(cur.pos) == '(': "receiver" else: "func"
+                "class" => line.pending = "class"
+                "struct" =>
+                    if lang == "rust":
+                        line.pending = "struct"
+                        push_context(st, "meta.struct.rust")
+                    else if lang == "go":
+                        push_context(st, "meta.struct.go")
+                "enum" =>
+                    line.pending = if lang == "rust": "enum" else: line.pending
+                "trait" =>
+                    line.pending = if lang == "rust": "trait" else: line.pending
+                "impl" =>
+                    line.pending = if lang == "rust" && cur.next_nonspace(cur.pos) != '<':
+                        "impl"
+                    else:
+                        line.pending
+                "namespace" => line.pending = "namespace"
+                "type" =>
+                    line.pending = if lang == "go": "type" else: line.pending
+                "extends" =>
+                    line.pending = if lang == "js" || lang == "java": "extends" else: line.pending
+                "implements" =>
+                    line.pending = if lang == "java": "extends" else: line.pending
+                _ => pass
+            if lang == "js" && (word == "const" || word == "let" || word == "var"):
+                # `const name = (...) =>` or `= function`: the name is a function
+                rest := cur.rest()
+                if rest.contains("=>") || rest.contains("function"):
+                    line.pending = "fnvar"
+            line.prev2 = line.prev
+            line.prev = word
+            continue
+        if (
+            c == '('
+            || c == ')'
+            || c == '{'
+            || c == '}'
+            || c == '['
+            || c == ']'
+            || c == ';'
+            || c == ','
+            || (c == ':' && !(cur.peek(1) == ':') && !(lang == "go" && cur.peek(1) == '='))
+            || (c == '#' && lang == "rust")
+            || (c == '@' && lang == "java")
+        ):
+            # class bodies
+            if c == '{':
+                st.depth += 1
+                if !st.depths.is_empty() && st.depths[st.depths.len() - 1] == -1:
+                    last := st.depths.len() - 1
+                    st.depths[last] = st.depth - 1
+            scope := punct_scope(c, lang, &line)
+            if lang == "rust" && c == '(' && line.pending == "params":
+                tok(out, cur.take(1), under(&ctx, ["punctuation.section.parameters.begin.rust"]))
+            else if lang == "rust" && c == ')' && line.in_params && line.param_depth == 1:
+                tok(out, cur.take(1), under(&ctx, ["punctuation.section.parameters.end.rust"]))
+            else if (
+                lang == "js"
+                && c == '('
+                && (line.pending == "params" || line.pending == "fnvar")
+            ):
+                tok(out, cur.take(1), under(&ctx, ["punctuation.section.group.begin.js"]))
+            else if lang == "js" && c == ')' && line.in_params && line.param_depth == 1:
+                tok(out, cur.take(1), under(&ctx, ["punctuation.section.group.end.js"]))
+            else if lang == "js" && c == ',' && line.in_params:
+                tok(out, cur.take(1), under(&ctx, ["punctuation.separator.parameter.function.js"]))
+            else:
+                tok(out, cur.take(1), under(&ctx, [scope]))
+            if c == '}':
+                st.depth -= 1
+                pop_class_if_done(st)
+            if (
+                c == ';'
+                && !st.depths.is_empty()
+                && st.depths[st.depths.len() - 1] == -1
+                && st.context[st.context.len() - 1].starts_with("meta.struct")
+            ):
+                _ := st.depths.pop()
+                _ := st.context.pop()
+            # function parameters
+            if c == '(':
+                if (
+                    line.pending == "params"
+                    || line.pending == "cparams"
+                    || line.pending == "receiver"
+                    || line.pending == "fnvar"
+                    || (lang == "js" && !line.in_params && arrow_after_paren(&cur))
+                ):
+                    line.in_params = true
+                    line.param_depth = 1
+                    line.expect_param = true
+                    line.pending = if line.pending == "receiver": "func" else: ""
+                else if line.in_params:
+                    line.param_depth += 1
+                else if lang == "js" && in_class_body(st) && line.prev != "":
+                    line.in_params = true
+                    line.param_depth = 1
+                    line.expect_param = true
+                else if (lang == "c" || lang == "c++") && line.prev2 != "" && is_c_type(line.prev2):
+                    line.in_params = true
+                    line.param_depth = 1
+                    line.expect_param = true
+            else if c == ')' && line.in_params:
+                line.param_depth -= 1
+                if line.param_depth == 0:
+                    line.in_params = false
+            else if c == ',' && line.in_params && line.param_depth == 1:
+                line.expect_param = true
+            line.prev2 = line.prev
+            line.prev = c.to_string()
+            continue
+        if c == '.' && !(cur.peek(1) == '.'):
+            accessor := match lang:
+                "java" => "punctuation.accessor.dot.java"
+                "rust" => "punctuation.accessor.dot.rust"
+                _ => sc("punctuation.accessor", lang)
+            tok(out, cur.take(1), under(&ctx, [accessor]))
+            line.prev2 = line.prev
+            line.prev = "."
+            continue
+        if cur.starts("::"):
+            tok(out, cur.take(2), under(&ctx, [sc("punctuation.accessor", lang)]))
+            line.prev2 = line.prev
+            line.prev = "::"
+            continue
+        if is_op_char(c) || c == ':':
+            op := take_operator(&mut cur, lang)
+            scope := if lang == "js" && op == "=>":
+                "storage.type.function.arrow.js"
+            else if (
+                (lang == "c" || lang == "c++")
+                && op == "*"
+                && (is_c_type(line.prev) || line.prev == "*" || is_type_like(line.prev))
+            ):
+                sc("keyword.operator", lang)
+            else if lang == "rust" && op == "=>":
+                "keyword.operator.rust"
+            else:
+                operator_scope(op, lang)
+            tok(out, op, under(&ctx, [scope]))
+            if line.in_params && op == "=":
+                line.expect_param = false
+            line.prev2 = line.prev
+            line.prev = op
+            continue
+        tok(out, cur.take(1), ctx)
+    st.flag = line.in_params
+
+## After a `(` just taken: does its matching `)` precede `=>`?
+fn arrow_after_paren(cur: &Cur) -> bool:
+    let depth = 1
+    let i = cur.pos
+    while i < cur.chars.len():
+        ch := cur.chars[i]
+        if ch == '(':
+            depth += 1
+        else if ch == ')':
+            depth -= 1
+            if depth == 0:
+                let j = i + 1
+                while j < cur.chars.len() && is_space(cur.chars[j]):
+                    j += 1
+                return cur.at(j) == '=' && cur.at(j + 1) == '>'
+        i += 1
+    false
+
+fn in_class_body(st: &LexState) -> bool:
+    !st.depths.is_empty() && st.depth == st.depths[st.depths.len() - 1] + 1
