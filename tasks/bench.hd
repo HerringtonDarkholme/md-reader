@@ -1,0 +1,30 @@
+## Render a file repeatedly in one process and print each iteration's time,
+## to measure steady-state rendering speed without startup cost.
+use pkg.app.render_inline
+use pkg.style.Format
+use pkg.theme.{default_preset, preset_theme}
+use std.cli.{Args, args}
+use std.fs.{FsRead, read_text}
+use std.path.Path
+use std.time.{Clock, elapsed, monotonic}
+
+pub fn main!() -> void $ Args + Clock + Console + FsRead:
+    words := args()
+    path := words.get(0).unwrap_or("README.md")
+    count := words.get(1).and_then(fn(n): n.parse::[usize]().ok()).unwrap_or(10)
+    format := if words.get(2).unwrap_or("plain") == "ansi": Format.Ansi else: Format.Plain
+    src := read_text!(Path(path)).expect("a readable file")
+    theme := preset_theme(default_preset())
+    let mut times: List[i64] = []
+    let total_bytes = 0
+    for _ in 0..count:
+        start := monotonic()
+        out := render_inline(src, "md", theme, 80, format, true)
+        times.push(elapsed(start).as_milliseconds())
+        total_bytes += out.len()
+    # Skip two warm-up iterations, then report min, median and mean.
+    let mut steady = times.slice(if count > 4: 2 else: 0, count)
+    let sum: i64 = steady.iter().sum()
+    steady.sort()
+    mean := f64(sum) / f64(steady.len())
+    println("iters ${steady.len()} min ${steady[0]} ms median ${steady[steady.len() / 2]} ms mean $mean ms; output ${total_bytes / count} bytes")

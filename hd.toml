@@ -10,5 +10,6 @@ Env = true
 Process = ["git"]
 
 [dev-capabilities]
+Clock = true
 Process = true
 FsRead = true

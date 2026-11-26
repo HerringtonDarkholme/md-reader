@@ -52,12 +52,13 @@ hd check --tests && hd test
 tools/golden.sh ansi
 ```
 
-For speed, build once and run the wasm with `--release` (hd-lang#2387: without
-it, `hd FILE.wasm` runs unoptimized machine code):
+For speed, build once and run the precompiled native artifact (release
+builds for wasmtime emit `.cwasm`, which starts in ~10 ms):
 
 ```sh
 hd build --release
-hd --release --cap FsRead=true --cap Env=true --cap Process=git build/release/md-reader.wasm -- README.md
+hd --cap FsRead=true --cap Env=true --cap Process=git build/release/md-reader.cwasm -- README.md
+hd run --release bench -- README.md 200    # steady-state render time, in-process
 ```
 
 `tools/` holds the Rust oracles used to generate tables and check each part:
