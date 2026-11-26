@@ -52,9 +52,13 @@ hd check --tests && hd test
 tools/golden.sh ansi
 ```
 
-Release builds currently panic in hd's wasm emitter
-([hd-lang#2381](https://github.com/HerringtonDarkholme/hd-lang/issues/2381));
-debug builds are used until that is fixed.
+For speed, build once and run the wasm with `--release` (hd-lang#2387: without
+it, `hd FILE.wasm` runs unoptimized machine code):
+
+```sh
+hd build --release
+hd --release --cap FsRead=true --cap Env=true --cap Process=git build/release/md-reader.wasm -- README.md
+```
 
 `tools/` holds the Rust oracles used to generate tables and check each part:
 `uwdump` (widths), `cmarkdump`, `latexdump`, `mermaiddump`, `syntectdump`.
