@@ -51,6 +51,8 @@ def hd_str(s):
 
 
 LIT = r'(r#*"(?:.*?)"#*|"(?:[^"\\]|\\.)*")'
+print("# SPDX-License-Identifier: MIT AND LPPL-1.3c")
+print("# Converted from unicodeit's LaTeX symbol data; see NOTICE.md and LICENSES/.")
 print("# Generated from unicodeit 0.2.1 (data 0.7.5) src/data.rs by tools/latexdump/gen_data.py.\n")
 for name in ['REPLACEMENTS', 'COMBINING_MARKS', 'SUB_SUPER_SCRIPTS']:
     body = src.split(f'pub const {name}: &[(&str, &str)] = &[')[1].split('\n];')[0]

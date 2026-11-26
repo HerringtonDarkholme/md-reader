@@ -63,3 +63,9 @@ hd run --release bench -- README.md 200    # steady-state render time, in-proces
 
 `tools/` holds the Rust oracles used to generate tables and check each part:
 `uwdump` (widths), `cmarkdump`, `latexdump`, `mermaiddump`, `syntectdump`.
+
+## License
+
+MIT (`LICENSE`). This is a port of Leaf and several Rust crates; their notices
+and licenses are in `NOTICE.md` and `LICENSES/`. The LaTeX symbol table
+(`src/latex/tables.hd`) is under `MIT AND LPPL-1.3c`, as its source is.
