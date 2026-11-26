@@ -5,6 +5,8 @@ A port of [Leaf](https://github.com/RivoLink/leaf)'s Markdown renderer to
 themed, wrapped Markdown to the terminal, as `leaf --inline` does, and adds
 a static git diff view and a `--toc` outline.
 
+![This README rendered by the hd port, in a light theme](images/preview.png)
+
 Leaf's interactive TUI is not ported: hd's host has no raw-mode key input,
 alternate screen, or terminal-size query.
 
