@@ -234,8 +234,9 @@ fn push_prefixed_wrapped_text(
     cont_budget := if max_width > cw: max(max_width - cw, 1) else: 1
     let current = ""
     let first_line = true
-    words := text.split_whitespace().collect::[List[string]]()
-    for word in words:
+    let any_word = false
+    for word in text.split_whitespace():
+        any_word = true
         budget := if first_line: first_budget else: cont_budget
         separator := if current == "": 0 else: 1
         if display_width(current) + separator + display_width(word) <= budget:
@@ -261,7 +262,7 @@ fn push_prefixed_wrapped_text(
                 first_line = false
     if current != "":
         out.push((if first_line: first_prefix else: continuation_prefix) + current + "\n")
-    else if words.is_empty():
+    else if !any_word:
         out.push("$first_prefix\n")
 
 fn wrap_display_text(text: string, max_width: usize) -> List[string]:

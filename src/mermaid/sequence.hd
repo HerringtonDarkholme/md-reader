@@ -164,16 +164,18 @@ fn parse_autonumber(line: string, compiler: &mut Compiler) -> bool:
     if rest.lower() == "off":
         compiler.numbering = false
         return true
-    parts := rest.split_whitespace().collect::[List[string]]()
-    if parts.len() > 2:
-        return false
-    let .Ok(start) = parts[0].parse::[usize]() else:
+    let mut words = rest.split_whitespace()
+    let .Ok(start) = words.next().unwrap_or("").parse::[usize]() else:
         return false
     let step = 1
-    if parts.len() == 2:
-        match parts[1].parse::[usize]():
-            .Ok(s) => step = s
-            .Err(_) => return false
+    match words.next():
+        .Some(second) =>
+            match second.parse::[usize]():
+                .Ok(s) => step = s
+                .Err(_) => return false
+        .None => pass
+    if words.next().is_some():
+        return false
     compiler.next_number = start
     compiler.step = step
     compiler.numbering = true

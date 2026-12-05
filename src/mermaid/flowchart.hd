@@ -280,11 +280,12 @@ pub fn parse(source: string) -> Graph?:
             continue
         let body = line
         if !header_seen:
-            words := line.replace(";", " ").split_whitespace().collect::[List[string]]()
-            if words.is_empty() || (words[0] != "graph" && words[0] != "flowchart"):
+            let mut words = line.replace(";", " ").split_whitespace()
+            keyword := words.next().unwrap_or("")
+            if keyword != "graph" && keyword != "flowchart":
                 return .None
             header_seen = true
-            direction = if words.len() > 1: words[1] else: "TD"
+            direction = words.next().unwrap_or("TD")
             semi := match line.find(";"):
                 .Some(found) => found
                 .None => continue

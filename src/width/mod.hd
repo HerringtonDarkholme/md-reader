@@ -157,28 +157,26 @@ fn segment_width(text: string) -> usize:
 pub fn display_width(text: string) -> usize:
     if !text.contains("\t"):
         return segment_width(text)
-    parts := text.split("\t").collect::[List[string]]()
     let width = 0
-    for (i, part) in parts.iter().enumerate():
-        width += segment_width(part)
-        if i + 1 < parts.len():
+    for (i, part) in text.split("\t").enumerate():
+        if i > 0:
             width += TAB_STOP() - width % TAB_STOP()
+        width += segment_width(part)
     width
 
 ## Replace each tab with spaces up to the next tab stop, counting from `start_width`.
 pub fn expand_tabs(text: string, start_width: usize) -> string:
     if !text.contains("\t"):
         return text
-    parts := text.split("\t").collect::[List[string]]()
     out := StringBuilder::new()
     let width = start_width
-    for (i, part) in parts.iter().enumerate():
-        out.push(part)
-        width += segment_width(part)
-        if i + 1 < parts.len():
+    for (i, part) in text.split("\t").enumerate():
+        if i > 0:
             spaces := TAB_STOP() - width % TAB_STOP()
             out.push(" ".repeat(spaces))
             width += spaces
+        out.push(part)
+        width += segment_width(part)
     out.build()
 
 ## Cut `text` to `max_width` columns, ending with an ellipsis when cut.

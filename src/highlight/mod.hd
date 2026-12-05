@@ -171,16 +171,6 @@ fn lex(syntax: string, state: &mut LexState, line: string, out: &mut List[Tok]) 
         "Markdown" => lex_markdown(state, line, out)
         _ => out.push(Tok { text: line, scopes: [] })
 
-## syntect's `LinesWithEndings`, without the endings: a final newline does
-## not start another line.
-fn split_lines(code: string) -> List[string]:
-    if code.is_empty():
-        return []
-    let mut lines = code.split("\n").collect::[List[string]]()
-    if code.ends_with("\n"):
-        _ := lines.pop()
-    lines
-
 ## Highlight `code` for the fence language `lang` with the syntect theme
 ## named `syntax_theme` (base16-ocean.dark when unknown). One list of spans
 ## per line, without the newline; tabs are left for the caller to expand.
@@ -190,7 +180,11 @@ pub fn highlight(code: string, lang: string, syntax_theme: string) -> List[List[
     let mut resolver = Resolver::new(theme_data(syntax_theme))
     let mut state = LexState {}
     let mut result: List[List[Span]] = []
-    for line in split_lines(code):
+    if code.is_empty():
+        return result
+    # syntect's `LinesWithEndings` without the endings: a final newline
+    # does not start another line.
+    for line in code.strip_suffix("\n").unwrap_or(code).split("\n"):
         let mut toks: List[Tok] = []
         lex(syntax, &mut state, line, &mut toks)
         let mut spans: List[Span] = []

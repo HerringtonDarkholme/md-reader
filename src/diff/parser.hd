@@ -23,20 +23,13 @@ enum WordDiffFormat:
     Plain
     Porcelain
 
-## Lines of `src` without their `\n`, as Rust's `split_inclusive('\n')` gives.
-fn source_lines(src: string) -> List[string]:
-    if src == "":
-        return []
-    let mut pieces = src.split("\n").collect::[List[string]]()
-    if src.ends_with("\n"):
-        _ := pieces.pop()
-    pieces
-
 ## Parse diff text into one entry per file.
 pub fn parse_unified_diff(src: string) -> List[DiffFile]:
     let mut parser = Parser { word_diff: word_diff_format(src) }
-    for line in source_lines(src):
-        parser.push_line(line)
+    # Lines without their `\n`, as Rust's `split_inclusive('\n')` gives.
+    if src != "":
+        for line in src.strip_suffix("\n").unwrap_or(src).split("\n"):
+            parser.push_line(line)
     parser.finish()
 
 fn first_char(line: string) -> char?:
@@ -584,23 +577,24 @@ fn plain_header_path(rest: string) -> string:
         _ => decode_header_path(rest)
 
 fn three_numbers(text: string, sep: string) -> List[i64]?:
-    parts := text.split(sep).collect::[List[string]]()
-    if parts.len() != 3:
-        return .None
     let mut out: List[i64] = []
-    for part in parts:
+    for part in text.split(sep):
+        if out.len() == 3:
+            return .None
         match part.parse::[i64]():
             .Ok(n) => out.push(n)
             .Err(_) => return .None
-    .Some(out)
+    if out.len() == 3: .Some(out) else: .None
 
 fn is_epoch_stamp(stamp: string) -> bool:
-    parts := stamp.split_whitespace().collect::[List[string]]()
-    if parts.len() < 2:
+    let mut words = stamp.split_whitespace()
+    let .Some(date) = words.next() else:
         return false
-    let .Some(ymd) = three_numbers(parts[0], "-") else:
+    let .Some(time) = words.next() else:
         return false
-    whole_seconds := parts[1].split(".").next().unwrap_or("")
+    let .Some(ymd) = three_numbers(date, "-") else:
+        return false
+    whole_seconds := time.split(".").next().unwrap_or("")
     let .Some(hms) = three_numbers(whole_seconds, ":") else:
         return false
     let (y, m, d) = (ymd[0], ymd[1], ymd[2])
@@ -621,7 +615,7 @@ fn is_epoch_stamp(stamp: string) -> bool:
     )
     if !in_range:
         return false
-    offset_minutes := match parts.get(2):
+    offset_minutes := match words.next():
         .Some(offset) => parse_utc_offset_minutes(offset)
         .None => 0i64
     local := days_from_civil(y, m, d) * 86400 + h * 3600 + min * 60 + sec
@@ -896,10 +890,14 @@ fn split_diff_git_paths(rest: string) -> (string, string):
         .Some(idx) =>
             return (strip_prefix(rest.slice(0, idx)), strip_prefix(rest.slice(idx + 1, rest.len())))
         .None => pass
-    tokens := rest.split_whitespace().collect::[List[string]]()
-    if tokens.len() >= 2:
-        return (strip_prefix(tokens[tokens.len() - 2]), strip_prefix(tokens[tokens.len() - 1]))
-    ("", "")
+    let before: string? = .None
+    let last: string? = .None
+    for token in rest.split_whitespace():
+        before = last
+        last = .Some(token)
+    match (before, last):
+        (.Some(a), .Some(b)) => (strip_prefix(a), strip_prefix(b))
+        _ => ("", "")
 
 fn is_char_boundary(text: string, i: usize) -> bool:
     if i >= text.len():
