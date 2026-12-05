@@ -133,7 +133,7 @@ fn parse_fence_line(line: string) -> Fence?:
 fn needs_normalization(src: string) -> bool:
     let in_fenced = false
     let fence_len = 0
-    for line in src.lines().collect::[List[string]]():
+    for line in src.lines():
         let .Some(fi) = parse_fence_line(line) else:
             continue
         if !in_fenced && !fi.info.is_empty():

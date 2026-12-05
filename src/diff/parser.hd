@@ -438,9 +438,9 @@ impl Parser:
             return
         match line.strip_prefix("index "):
             .Some(rest) =>
-                parts := rest.split_whitespace().collect::[List[string]]()
-                payload := parts.get(0).unwrap_or("")
-                mode := parts.get(1).unwrap_or("")
+                let mut words = rest.split_whitespace()
+                payload := words.next().unwrap_or("")
+                mode := words.next().unwrap_or("")
                 match payload.split_once(".."):
                     .Some((old_sha, new_sha)) =>
                         if old_sha != "":
@@ -571,7 +571,7 @@ fn is_plain_diff_command(line: string) -> bool:
         return false
     let has_option = false
     let has_operand = false
-    for token in rest.split_whitespace().collect::[List[string]]():
+    for token in rest.split_whitespace():
         if token.starts_with("-"):
             has_option = true
         else:
@@ -600,7 +600,7 @@ fn is_epoch_stamp(stamp: string) -> bool:
         return false
     let .Some(ymd) = three_numbers(parts[0], "-") else:
         return false
-    whole_seconds := parts[1].split(".").collect::[List[string]]()[0]
+    whole_seconds := parts[1].split(".").next().unwrap_or("")
     let .Some(hms) = three_numbers(whole_seconds, ":") else:
         return false
     let (y, m, d) = (ymd[0], ymd[1], ymd[2])
@@ -666,7 +666,7 @@ fn decode_header_path(rest0: string) -> string:
     rest := rest0.trim_end()
     if rest.starts_with("\""):
         return decode_path(rest)
-    rest.split("\t").collect::[List[string]]()[0]
+    rest.split("\t").next().unwrap_or("")
 
 fn decode_path(raw0: string) -> string:
     raw := raw0.trim_end()
@@ -842,7 +842,7 @@ pub fn parse_hunk_header(line: string) -> (HunkHeader, string)?:
     let old_last: (u32, u32)? = .None
     let minus_count = 0
     let new_range: (u32, u32)? = .None
-    for tok in range.split_whitespace().collect::[List[string]]():
+    for tok in range.split_whitespace():
         match tok.strip_prefix("-"):
             .Some(rest) =>
                 old_last = .Some(parse_range_pair(rest))

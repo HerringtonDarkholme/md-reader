@@ -76,7 +76,7 @@ pub fn is_diff_input(ext: string, forced: bool, src: string) -> bool:
 ## code fence within the first 64 lines.
 pub fn stdin_looks_like_diff(src: string) -> bool:
     let mut lines: List[string] = []
-    for (n, raw) in src.split("\n").collect::[List[string]]().iter().enumerate():
+    for (n, raw) in src.split("\n").enumerate():
         if n >= 64:
             break
         lines.push(raw.strip_suffix("\r").unwrap_or(raw))

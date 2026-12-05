@@ -57,7 +57,7 @@ fn label_lines(raw: string) -> List[string]:
         text.replace("<br/>", "\n")
             .replace("<br>", "\n")
             .replace("<br />", "\n")
-            .split("\n").collect::[List[string]]()
+            .split("\n")
     ):
         lines.push(part.trim())
     lines
@@ -274,7 +274,7 @@ pub fn parse(source: string) -> Graph?:
     let mut statements: List[string] = []
     let direction = ""
     let header_seen = false
-    for raw in source.lines().collect::[List[string]]():
+    for raw in source.lines():
         line := raw.trim()
         if line == "" || line.starts_with("%%"):
             continue
@@ -289,7 +289,7 @@ pub fn parse(source: string) -> Graph?:
                 .Some(found) => found
                 .None => continue
             body = line.slice(semi + 1, line.len())
-        for part in body.split(";").collect::[List[string]]():
+        for part in body.split(";"):
             s := part.trim()
             if s != "":
                 statements.push(s)

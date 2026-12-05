@@ -211,7 +211,7 @@ fn parse_note(line: string, compiler: &Compiler) -> Result[Event?, string]:
     if names == "" || text == "":
         return .Ok(.None)
     let mut who: List[usize] = []
-    for name in names.split(",").collect::[List[string]]():
+    for name in names.split(","):
         n := name.trim()
         if n == "":
             continue
@@ -266,7 +266,7 @@ fn parse_message(line: string, compiler: &mut Compiler) -> bool:
 
 fn compile(source: string) -> Model?:
     let mut lines: List[string] = []
-    for raw in source.lines().collect::[List[string]]():
+    for raw in source.lines():
         lines.push(raw.trim())
     let i = 0
     if i < lines.len() && lines[i] == "---":
