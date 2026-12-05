@@ -69,20 +69,8 @@ fn keyword_rest(line: string, keyword: string) -> string?:
 
 fn is_block_line(line: string) -> bool:
     for keyword in [
-        "loop",
-        "alt",
-        "opt",
-        "par",
-        "critical",
-        "break",
-        "rect",
-        "else",
-        "and",
-        "option",
-        "end",
-        "box",
-        "create",
-        "destroy",
+        "loop", "alt", "opt", "par", "critical", "break", "rect", "else", "and", "option", "end",
+        "box", "create", "destroy",
     ]:
         match keyword_rest(line, keyword):
             .Some(_) => return true

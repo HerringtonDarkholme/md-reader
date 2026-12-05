@@ -27,4 +27,6 @@ pub fn main!() -> void $ Args + Clock + Console + FsRead:
     let sum: i64 = steady.iter().sum()
     steady.sort()
     mean := f64(sum) / f64(steady.len())
-    println("iters ${steady.len()} min ${steady[0]} ms median ${steady[steady.len() / 2]} ms mean $mean ms; output ${total_bytes / count} bytes")
+    println(
+        "iters ${steady.len()} min ${steady[0]} ms median ${steady[steady.len() / 2]} ms mean $mean ms; output ${total_bytes / count} bytes",
+    )

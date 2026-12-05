@@ -491,19 +491,7 @@ pub fn lex_python(st: &mut LexState, line: string, out: &mut List[Tok]) -> void:
         if "=+-*/%<>!&|^~@".contains(c.to_string()):
             let op = cur.take(1)
             for two in [
-                "==",
-                "!=",
-                "<=",
-                ">=",
-                "->",
-                "+=",
-                "-=",
-                "*=",
-                "/=",
-                "**",
-                "//",
-                "<<",
-                ">>",
+                "==", "!=", "<=", ">=", "->", "+=", "-=", "*=", "/=", "**", "//", "<<", ">>",
             ]:
                 if (op + cur.peek().to_string()) == two:
                     op = op + cur.take(1)

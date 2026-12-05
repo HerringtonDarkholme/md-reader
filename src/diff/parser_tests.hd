@@ -82,9 +82,7 @@ tests:
     fn change_of_stamp(stamp: string) -> FileChange:
         parse_unified_diff(
             "--- a/f\t$stamp\n+++ b/f\t2026-01-01 00:00:00 +0000\n@@ -0,0 +1 @@\n+n\n",
-        )[
-            0
-        ]
+        )[0]
             .change
 
     it("basic single file single hunk"):

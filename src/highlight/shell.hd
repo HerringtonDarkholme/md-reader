@@ -14,21 +14,8 @@ use super.common.{
 }
 
 KEYWORDS := [
-    "if",
-    "then",
-    "else",
-    "elif",
-    "fi",
-    "for",
-    "in",
-    "do",
-    "done",
-    "while",
-    "until",
-    "case",
-    "esac",
-    "select",
-    "!",
+    "if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "until", "case", "esac",
+    "select", "!",
 ]
 BUILTINS := [
     "echo",

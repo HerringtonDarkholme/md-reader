@@ -22,7 +22,8 @@ it("matches leaf's plain and ANSI output for the whole corpus"):
         src := read_text!(entry.path).expect("a readable corpus file")
         for width in [80, 40]:
             for (suffix, format) in [("plain", Format.Plain), ("ansi", Format.Ansi)]:
-                golden := read_text!(Path("tests/golden/$name.$width.$suffix")).unwrap_or("<missing golden>")
+                golden := read_text!(Path("tests/golden/$name.$width.$suffix"))
+                    .unwrap_or("<missing golden>")
                 checked += 1
                 if render_inline(src, "md", theme, width, format, true) != golden:
                     failed.push("$name.$width.$suffix")

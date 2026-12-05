@@ -43,13 +43,7 @@ fn parse_rgb_color(value: string) -> Color?:
     b := parts.next()?.trim().parse::[u8]().ok()?
     if parts.next().is_some():
         return .None
-    .Some(
-        rgb(
-            r,
-            g,
-            b,
-        ),
-    )
+    .Some(rgb(r, g, b))
 
 ## A color name as ratatui reads it: `light-blue`, `bright red`, `grey`, an
 ## index `0`..`255`, or `#rrggbb`.
