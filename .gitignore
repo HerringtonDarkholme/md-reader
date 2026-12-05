@@ -2,3 +2,5 @@
 tests/emptycfg/
 target/
 .claude/worktrees/
+# C provider builds are per machine: `hd run build`
+native/*-*/

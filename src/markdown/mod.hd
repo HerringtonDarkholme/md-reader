@@ -32,7 +32,7 @@ use self.prep.{
 use self.tables.TableBuf
 use self.wrap.{push_wrapped_code_lines, push_wrapped_prefixed_lines, spans_width}
 
-pub use self.prep.{toc_levels}
+pub use self.prep.{TocEntry, toc_levels}
 
 ## Rendering options.
 pub struct Options:

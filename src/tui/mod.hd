@@ -1,0 +1,879 @@
+## The interactive viewer (Leaf's TUI, core features): scrolling, search,
+## go-to-line, the TOC sidebar and heading jumps, line numbers, mouse wheel,
+## watch mode and a help popup. Drawing goes through the `Terminal` host
+## capability; the rest is plain state and functions, tested with a fake.
+
+use pkg.app.{Doc, View, document_lines}
+use pkg.markdown.{TocEntry, toc_levels}
+use pkg.style.{BOLD, Line, REVERSED, Span, Style, clip_line, style_escape}
+use pkg.term.{Terminal, split_size}
+use pkg.theme.MarkdownTheme
+use pkg.width.{clusters, display_width, truncate_display_width}
+use std.fs.{FsRead, read_text, stat}
+use std.path.Path
+use std.text.StringBuilder
+use std.time.Timestamp
+
+fn ESC() -> string:
+    "\u{1b}["
+
+## Scroll distance of `d`/`u`, as Leaf's default `page-scroll-size`.
+fn PAGE() -> usize:
+    20
+
+fn TOC_WIDTH() -> usize:
+    30
+
+# ---- input ----
+
+## A decoded key or mouse event.
+@derive(Eq, Debug)
+pub enum Key:
+    Char(c: char)
+    ## Ctrl plus a letter, as its lowercase ASCII byte.
+    Ctrl(letter: u8)
+    Up
+    Down
+    Left
+    Right
+    PageUp
+    PageDown
+    Home
+    End
+    Enter
+    Esc
+    Backspace
+    Tab
+    WheelUp
+    WheelDown
+    Unknown
+
+fn utf8_len(lead: u8) -> usize:
+    if lead < 0x80:
+        1
+    else if lead >= 0xF0:
+        4
+    else if lead >= 0xE0:
+        3
+    else if lead >= 0xC0:
+        2
+    else:
+        1
+
+fn csi_key(params: string, final: u8) -> Key:
+    match final:
+        65 => .Up
+        66 => .Down
+        67 => .Right
+        68 => .Left
+        72 => .Home
+        70 => .End
+        126 =>
+            match params:
+                "1" => .Home
+                "7" => .Home
+                "4" => .End
+                "8" => .End
+                "5" => .PageUp
+                "6" => .PageDown
+                _ => .Unknown
+        _ => .Unknown
+
+fn mouse_key(params: string) -> Key:
+    let .Some(button) = params.split(";").next() else:
+        return .Unknown
+    match button:
+        "64" => .WheelUp
+        "65" => .WheelDown
+        _ => .Unknown
+
+## Decode raw terminal input into keys. A lone ESC at the end of a read is
+## the Escape key.
+pub fn parse_keys(bytes: List[u8]) -> List[Key]:
+    let mut keys: List[Key] = []
+    let i = 0
+    n := bytes.len()
+    while i < n:
+        b := bytes[i]
+        if b == 27:
+            if i + 1 < n && (bytes[i + 1] == 91 || bytes[i + 1] == 79):
+                ss3 := bytes[i + 1] == 79
+                let j = i + 2
+                let params = StringBuilder::new()
+                let mouse = false
+                if j < n && bytes[j] == 60:
+                    mouse = true
+                    j += 1
+                while j < n && (bytes[j] < 64 || bytes[j] > 126):
+                    params.push_ascii(bytes[j])
+                    j += 1
+                if j >= n:
+                    keys.push(.Unknown)
+                    break
+                text := params.build()
+                if mouse:
+                    if bytes[j] == 77:
+                        keys.push(mouse_key(text))
+                else if ss3:
+                    keys.push(csi_key("", bytes[j]))
+                else:
+                    keys.push(csi_key(text, bytes[j]))
+                i = j + 1
+                continue
+            keys.push(.Esc)
+            i += 1
+            continue
+        if b == 13 || b == 10:
+            keys.push(.Enter)
+        else if b == 127 || b == 8:
+            keys.push(.Backspace)
+        else if b == 9:
+            keys.push(.Tab)
+        else if b >= 1 && b <= 26:
+            keys.push(.Ctrl(b + 96))
+        else if b >= 32:
+            len := utf8_len(b)
+            end := if i + len <= n: i + len else: n
+            match string::from_utf8(bytes.slice(i, end)):
+                .Ok(text) =>
+                    match text.chars().next():
+                        .Some(c) => keys.push(.Char(c))
+                        .None => keys.push(.Unknown)
+                .Err(_) => keys.push(.Unknown)
+            i = end
+            continue
+        i += 1
+    keys
+
+# ---- state ----
+
+@derive(Eq, Debug)
+pub enum Mode:
+    Normal
+    Search(input: string)
+    Goto(input: string)
+    Help
+
+## What the event loop must do after a key.
+@derive(Eq, Debug)
+pub enum Effect:
+    Nothing
+    Redraw
+    ## The content width changed: render again, then redraw.
+    Rerender
+    Reload
+    Mouse(on: bool)
+    Quit
+
+## The viewer's state.
+pub struct Viewer:
+    pub lines: List[Line] = []
+    pub toc: List[TocEntry] = []
+    plain: List[string] = []
+    pub top: usize = 0
+    pub cols: usize = 80
+    pub rows: usize = 24
+    pub show_toc: bool = false
+    pub line_numbers: bool = false
+    pub mode: Mode = .Normal
+    pub query: string = ""
+    matches: List[usize] = []
+    match_index: usize = 0
+    pub flash: string = ""
+    flash_ticks: usize = 0
+    pub mouse: bool = true
+    pub watch: bool = false
+    pub title: string = ""
+    pub path: string = ""
+    zero_prefix: bool = false
+    stepping: bool = false
+    ## The configured maximum content width, if any.
+    pub max_width: usize? = .None
+
+## Lowercase ASCII letters only, so byte offsets stay the same for search.
+fn ascii_lower(text: string) -> string:
+    let mut bytes: List[u8] = []
+    for b in text.bytes():
+        bytes.push(if b >= 65 && b <= 90: b + 32 else: b)
+    string::from_utf8(bytes).unwrap_or(text)
+
+fn digits(n: usize) -> usize:
+    "$n".len()
+
+impl Viewer:
+    ## Rows available for content (the last row is the status bar).
+    pub fn body_rows(&self) -> usize:
+        if self.rows > 1: self.rows - 1 else: 1
+
+    fn toc_cols(&self) -> usize:
+        if !self.show_toc || self.toc.is_empty():
+            return 0
+        w := TOC_WIDTH()
+        if self.cols > w * 2: w + 1 else: 0
+
+    fn gutter_cols(&self) -> usize:
+        if self.line_numbers: digits(if self.lines.len() > 0: self.lines.len() else: 1) + 1 else: 0
+
+    ## The width the document is rendered at.
+    pub fn content_width(&self) -> usize:
+        used := self.toc_cols() + self.gutter_cols()
+        let w = if self.cols > used: self.cols - used else: 1
+        match self.max_width:
+            .Some(m) =>
+                if w > m:
+                    w = m
+            .None => pass
+        if w < 20: 20 else: w
+
+    ## Install freshly rendered lines, keeping the reading position.
+    pub fn set_lines(&mut self, lines: List[Line], toc: List[TocEntry]) -> void:
+        self.lines = lines
+        self.toc = toc
+        self.plain = [for line in self.lines => ascii_lower(line.plain())]
+        if self.query != "":
+            self.find_matches()
+        self.clamp()
+
+    fn max_top(&self) -> usize:
+        body := self.body_rows()
+        if self.lines.len() > body: self.lines.len() - body else: 0
+
+    fn clamp(&mut self) -> void:
+        m := self.max_top()
+        if self.top > m:
+            self.top = m
+
+    pub fn scroll_down(&mut self, n: usize) -> void:
+        self.top += n
+        self.clamp()
+
+    pub fn scroll_up(&mut self, n: usize) -> void:
+        self.top = if self.top > n: self.top - n else: 0
+
+    fn say(&mut self, text: string) -> void:
+        self.flash = text
+        self.flash_ticks = 8
+
+    ## Count down the status message; true when it just cleared.
+    pub fn tick(&mut self) -> bool:
+        if self.flash_ticks == 0:
+            return false
+        self.flash_ticks -= 1
+        if self.flash_ticks == 0:
+            self.flash = ""
+            return true
+        false
+
+    fn find_matches(&mut self) -> void:
+        self.matches.clear()
+        needle := ascii_lower(self.query)
+        if needle == "":
+            return
+        for (i, text) in self.plain.iter().enumerate():
+            if text.contains(needle):
+                self.matches.push(i)
+
+    fn jump_to_match(&mut self, forward: bool) -> void:
+        if self.matches.is_empty():
+            self.say("Pattern not found: ${self.query}")
+            return
+        count := self.matches.len()
+        # Step from the current match while it is on screen (the view may be
+        # clamped at the end, below the match's own line); otherwise search
+        # from the top line.
+        current := self.matches[if self.match_index < count: self.match_index else: 0]
+        on_screen := current >= self.top && current < self.top + self.body_rows()
+        if self.stepping && on_screen:
+            self.match_index = if forward:
+                (self.match_index + 1) % count
+            else:
+                (self.match_index + count - 1) % count
+            self.top = self.matches[self.match_index]
+            self.clamp()
+            self.say("[${self.match_index + 1}/$count] ${self.query}")
+            return
+        let found: usize? = .None
+        if forward:
+            for (k, line) in self.matches.iter().enumerate():
+                if line > self.top:
+                    found = .Some(k)
+                    break
+            self.match_index = found.unwrap_or(0)
+        else:
+            let k = count
+            while k > 0:
+                k -= 1
+                if self.matches[k] < self.top:
+                    found = .Some(k)
+                    break
+            self.match_index = found.unwrap_or(count - 1)
+        self.top = self.matches[self.match_index]
+        self.clamp()
+        self.stepping = true
+        self.say("[${self.match_index + 1}/$count] ${self.query}")
+
+    ## The headings Leaf's sidebar lists: the root level and the one below.
+    fn nav_entries(&self) -> List[TocEntry]:
+        let .Some((root, sub)) = toc_levels(&self.toc) else:
+            return []
+        [for e in self.toc if e.level == root || sub == .Some(e.level) => e]
+
+    fn root_entries(&self) -> List[TocEntry]:
+        let .Some((root, _)) = toc_levels(&self.toc) else:
+            return []
+        [for e in self.toc if e.level == root => e]
+
+    ## The index (into `nav_entries`) of the section the top line is in.
+    fn active_entry(&self, entries: &List[TocEntry]) -> usize?:
+        let found: usize? = .None
+        for (i, e) in entries.iter().enumerate():
+            if e.line <= self.top:
+                found = .Some(i)
+        found
+
+    fn jump_heading(&mut self, forward: bool) -> void:
+        entries := self.nav_entries()
+        if forward:
+            for e in entries:
+                if e.line > self.top:
+                    self.top = e.line
+                    self.clamp()
+                    return
+        else:
+            let k = entries.len()
+            while k > 0:
+                k -= 1
+                if entries[k].line < self.top:
+                    self.top = entries[k].line
+                    return
+
+    fn jump_root(&mut self, n: usize, from_end: bool) -> void:
+        roots := self.root_entries()
+        if n == 0 || n > roots.len():
+            return
+        index := if from_end: roots.len() - n else: n - 1
+        self.top = roots[index].line
+        self.clamp()
+
+    ## Apply one key.
+    pub fn handle(&mut self, key: Key) -> Effect:
+        match self.mode:
+            .Help =>
+                self.mode = .Normal
+                return .Redraw
+            .Search(input) => return self.edit_prompt(key, input, true)
+            .Goto(input) => return self.edit_prompt(key, input, false)
+            .Normal => pass
+        zero := self.zero_prefix
+        self.zero_prefix = false
+        match key:
+            .Char('q') => .Quit
+            .Ctrl(99) => .Quit
+            .Esc =>
+                self.query = ""
+                self.matches.clear()
+                .Redraw
+            .Char('j') =>
+                self.scroll_down(1)
+                .Redraw
+            .Down =>
+                self.scroll_down(1)
+                .Redraw
+            .Enter =>
+                self.scroll_down(1)
+                .Redraw
+            .WheelDown =>
+                self.scroll_down(3)
+                .Redraw
+            .Char('k') =>
+                self.scroll_up(1)
+                .Redraw
+            .Up =>
+                self.scroll_up(1)
+                .Redraw
+            .WheelUp =>
+                self.scroll_up(3)
+                .Redraw
+            .Char('d') =>
+                self.scroll_down(PAGE())
+                .Redraw
+            .PageDown =>
+                self.scroll_down(PAGE())
+                .Redraw
+            .Char(' ') =>
+                self.scroll_down(self.body_rows())
+                .Redraw
+            .Char('u') =>
+                self.scroll_up(PAGE())
+                .Redraw
+            .PageUp =>
+                self.scroll_up(PAGE())
+                .Redraw
+            .Char('g') =>
+                self.top = 0
+                .Redraw
+            .Home =>
+                self.top = 0
+                .Redraw
+            .Char('G') =>
+                self.top = self.max_top()
+                .Redraw
+            .End =>
+                self.top = self.max_top()
+                .Redraw
+            .Char('J') =>
+                self.jump_heading(true)
+                .Redraw
+            .Char('D') =>
+                self.jump_heading(true)
+                .Redraw
+            .Char('K') =>
+                self.jump_heading(false)
+                .Redraw
+            .Char('U') =>
+                self.jump_heading(false)
+                .Redraw
+            .Char('0') =>
+                self.zero_prefix = true
+                .Nothing
+            .Char('t') =>
+                self.show_toc = !self.show_toc
+                .Rerender
+            .Char('L') =>
+                self.line_numbers = !self.line_numbers
+                .Rerender
+            .Char('M') =>
+                self.mouse = !self.mouse
+                self.say(if self.mouse: "Mouse capture on" else: "Mouse capture off")
+                .Mouse(self.mouse)
+            .Char('/') =>
+                self.mode = .Search("")
+                .Redraw
+            .Ctrl(102) =>
+                self.mode = .Search("")
+                .Redraw
+            .Char(':') =>
+                self.mode = .Goto("")
+                .Redraw
+            .Ctrl(108) =>
+                self.mode = .Goto("")
+                .Redraw
+            .Char('n') =>
+                self.jump_to_match(true)
+                .Redraw
+            .Char('N') =>
+                self.jump_to_match(false)
+                .Redraw
+            .Char('p') =>
+                self.say(if self.path == "": "stdin" else: self.path)
+                .Redraw
+            .Char('w') =>
+                if self.path == "":
+                    self.say("Watch mode needs a file")
+                else:
+                    self.watch = !self.watch
+                    self.say(if self.watch: "Watch mode on" else: "Watch mode off")
+                .Redraw
+            .Char('r') => .Reload
+            .Char('?') =>
+                self.mode = .Help
+                .Redraw
+            .Char(c) =>
+                match c.to_digit(10):
+                    .Some(d) =>
+                        if d >= 1:
+                            self.jump_root(usize(d), zero)
+                            return .Redraw
+                        .Nothing
+                    .None => .Nothing
+            _ => .Nothing
+
+    fn edit_prompt(&mut self, key: Key, input: string, search: bool) -> Effect:
+        match key:
+            .Esc =>
+                self.mode = .Normal
+                .Redraw
+            .Enter =>
+                self.mode = .Normal
+                if search:
+                    self.query = input
+                    self.stepping = false
+                    self.find_matches()
+                    if input != "":
+                        self.top = if self.top > 0: self.top - 1 else: 0
+                        self.jump_to_match(true)
+                else:
+                    match input.trim().parse::[usize]():
+                        .Ok(n) =>
+                            self.top = if n > 0: n - 1 else: 0
+                            self.clamp()
+                        .Err(_) =>
+                            if input.trim() != "":
+                                self.say("Not a line number: $input")
+                .Redraw
+            .Backspace =>
+                let shorter = input
+                match input.char_indices().last():
+                    .Some((at, _)) => shorter = input.slice(0, at)
+                    .None => pass
+                self.mode = if search: .Search(shorter) else: .Goto(shorter)
+                .Redraw
+            .Char(c) =>
+                if !search && !c.is_ascii_digit():
+                    return .Nothing
+                text := input + "$c"
+                self.mode = if search: .Search(text) else: .Goto(text)
+                .Redraw
+            _ => .Nothing
+
+# ---- drawing ----
+
+fn styled(text: string, style: Style) -> string:
+    open := style_escape(style)
+    if open == "": text else: open + text + "\u{1b}[0m"
+
+fn pad_to(text: string, width: usize) -> string:
+    w := display_width(text)
+    if w >= width: truncate_display_width(text, width) else: text + " ".repeat(width - w)
+
+## Split a line's spans so that search matches get the highlight background.
+fn highlight(line: &Line, needle: string, bg: Style) -> Line:
+    let mut out: List[Span] = []
+    for span in line.spans:
+        lower := ascii_lower(span.content)
+        let rest = 0
+        let from = 0
+        while true:
+            let .Some(at) = lower.slice(from, lower.len()).find(needle) else:
+                break
+            start := from + at
+            end := start + needle.len()
+            if start > rest:
+                out.push(Span::styled(span.content.slice(rest, start), span.style))
+            out.push(Span::styled(span.content.slice(start, end), span.style.patch(bg)))
+            rest = end
+            from = end
+        if rest < span.content.len():
+            out.push(Span::styled(span.content.slice(rest, span.content.len()), span.style))
+    Line::of(out)
+
+fn toc_label(entry: &TocEntry, root: u8, index: usize, width: usize) -> string:
+    if entry.level == root:
+        number := if index < 10: "0$index" else: "$index"
+        pad_to("  $number ${entry.title}", width)
+    else:
+        pad_to("     • ${entry.title}", width)
+
+impl Viewer:
+    fn toc_rows(&self, theme: &MarkdownTheme) -> List[string]:
+        width := TOC_WIDTH()
+        entries := self.nav_entries()
+        root := match toc_levels(&self.toc):
+            .Some((r, _)) => r
+            .None => 1
+        active := self.active_entry(&entries)
+        body := self.body_rows()
+        let mut rows: List[string] = [
+            styled(pad_to("  TABLE OF CONTENTS", width), Style::fg(theme.heading_1).bold()),
+            " ".repeat(width),
+        ]
+        visible := if body > 2: body - 2 else: 0
+        let first = 0
+        match active:
+            .Some(a) =>
+                if a >= visible:
+                    first = a + 1 - visible
+            .None => pass
+        let index = 0
+        for (i, e) in entries.iter().enumerate():
+            if e.level == root:
+                index += 1
+            if i < first || rows.len() >= body:
+                continue
+            label := toc_label(&e, root, index, width)
+            style := if active == .Some(i):
+                Style::fg(theme.heading_1).bold().add_mod(REVERSED())
+            else:
+                Style::fg(theme.text)
+            rows.push(styled(label, style))
+        rows
+
+    fn status_line(&self, theme: &MarkdownTheme) -> string:
+        bar := Style::fg(theme.text).with_bg(theme.inline_code_bg)
+        brand := styled(" leaf ", Style::fg(theme.inline_code_bg).with_bg(theme.heading_1).bold())
+        left := match self.mode:
+            .Search(input) => " /$input▏"
+            .Goto(input) => " :$input▏"
+            _ =>
+                if self.flash != "": " ${self.flash}" else: " ${self.title}"
+        total := self.lines.len()
+        body := self.body_rows()
+        percent := if total <= body || self.max_top() == 0:
+            100
+        else:
+            self.top * 100 / self.max_top()
+        mode_tags := (
+            (if self.watch: " WATCH" else: "")
+            + (if self.query != "": " /${self.query}" else: "")
+        )
+        right := "$mode_tags  L${self.top + 1}/$total  $percent%  ? help "
+        room := if self.cols > 6: self.cols - 6 else: 0
+        right_w := display_width(right)
+        left_room := if room > right_w: room - right_w else: 0
+        brand + styled(pad_to(left, left_room) + truncate_display_width(right, room), bar)
+
+    fn help_box(&self, theme: &MarkdownTheme) -> List[string]:
+        items := [
+            "j/k ↓/↑      scroll",
+            "d/u PgDn/PgUp  scroll 20 lines",
+            "space        page down",
+            "g/G Home/End top / bottom",
+            "J/K          next / previous heading",
+            "1-9 0+1-9    jump to heading",
+            "t            toggle TOC",
+            "/ Ctrl+F     find; n/N next/prev",
+            ": Ctrl+L     go to line",
+            "L            toggle line numbers",
+            "M            toggle mouse capture",
+            "w / r        watch mode / reload",
+            "p            show file path",
+            "q Ctrl+C     quit",
+        ]
+        inner := 34
+        frame := Style::fg(theme.code_frame)
+        let mut rows: List[string] = [styled("┌─ Help " + "─".repeat(inner - 6) + "┐", frame)]
+        for item in items:
+            rows.push(
+                styled("│", frame)
+                + styled(pad_to(" $item", inner), Style::fg(theme.text))
+                + styled("│", frame),
+            )
+        rows.push(styled("└" + "─".repeat(inner) + "┘", frame))
+        rows
+
+    ## The whole screen as one write: every row is placed and cleared, inside
+    ## a synchronized update so the terminal shows it at once.
+    pub fn frame(&self, theme: &MarkdownTheme) -> string:
+        out := StringBuilder::new()
+        out.push(ESC() + "?2026h")
+        body := self.body_rows()
+        toc_w := self.toc_cols()
+        toc := if toc_w > 0: self.toc_rows(theme) else: []
+        gutter := self.gutter_cols()
+        width := if self.cols > toc_w + gutter: self.cols - toc_w - gutter else: 1
+        needle := ascii_lower(self.query)
+        current := if self.matches.is_empty(): self.lines.len() else: self.matches[self.match_index]
+        for r in 0..body:
+            out.push(ESC() + "${r + 1};1H")
+            if toc_w > 0:
+                out.push(toc.get(r).unwrap_or(" ".repeat(TOC_WIDTH())))
+                out.push(styled("│", Style::fg(theme.rule)))
+            i := self.top + r
+            if gutter > 0:
+                label := if i < self.lines.len():
+                    "${i + 1}".pad_start(gutter - 1) + " "
+                else:
+                    " ".repeat(gutter)
+                out.push(styled(label, Style::fg(theme.code_gutter)))
+            if i < self.lines.len():
+                line := self.lines[i]
+                if needle != "" && self.plain[i].contains(needle):
+                    bg := Style::new()
+                        .with_bg(
+                            if i == current: theme.search_match_bg else: theme.search_highlight_bg
+                        )
+                    _ := clip_line(out, &highlight(&line, needle, bg), width)
+                else:
+                    _ := clip_line(out, &line, width)
+            out.push(ESC() + "K")
+        if self.mode == .Help:
+            popup := self.help_box(theme)
+            box_w := 36
+            left := if self.cols > box_w: (self.cols - box_w) / 2 else: 0
+            top := if body > popup.len(): (body - popup.len()) / 2 else: 0
+            for (k, row) in popup.iter().enumerate():
+                out.push(ESC() + "${top + k + 1};${left + 1}H" + row)
+        out.push(ESC() + "${self.rows};1H")
+        out.push(self.status_line(theme))
+        out.push(ESC() + "K")
+        out.push(ESC() + "?2026l")
+        out.build()
+
+# ---- the event loop ----
+
+fn mtime!(path: string) -> Timestamp? $ FsRead:
+    match stat!(Path(path)):
+        .Ok(.Some(entry)) => entry.modified
+        _ => .None
+
+## Show `doc` full screen until the user quits. `path` ("" for stdin) is
+## watched for changes when watch mode is on.
+pub fn run!(
+    doc: Doc,
+    view: View,
+    title: string,
+    path: string,
+    max_width: usize? = .None,
+) -> void $ FsRead + Terminal:
+    term := $.use(Terminal)
+    let mut viewer = Viewer { title: title, path: path, max_width: max_width }
+    let (cols, rows) = split_size(term.size())
+    viewer.cols = cols
+    viewer.rows = rows
+    let current = doc
+    let (lines, toc) = document_lines(&current, &view, viewer.content_width())
+    viewer.set_lines(lines, toc)
+    _ := term.screen(true, viewer.mouse)
+    _ := term.write(viewer.frame(&view.theme.markdown))
+    let modified: Timestamp? = if path == "": .None else: mtime!(path)
+    let ticks = 0
+    while true:
+        let dirty = false
+        let rerender = false
+        let reload = false
+        let quit = false
+        for key in parse_keys(term.read!(250)):
+            match viewer.handle(key):
+                .Quit => quit = true
+                .Redraw => dirty = true
+                .Rerender => rerender = true
+                .Reload => reload = true
+                .Mouse(on) =>
+                    _ := term.screen(true, on)
+                    dirty = true
+                .Nothing => pass
+            if quit:
+                break
+        if quit:
+            break
+        if term.resized():
+            let (c, r) = split_size(term.size())
+            viewer.cols = c
+            viewer.rows = r
+            rerender = true
+        ticks += 1
+        if viewer.watch && ticks % 4 == 0:
+            now := mtime!(path)
+            if now != modified:
+                modified = now
+                reload = true
+        if reload && path != "":
+            match read_text!(Path(path)):
+                .Ok(text) =>
+                    current = match current:
+                        .Markdown(_, ext) => Doc.Markdown(text, ext)
+                        .Diff(_) => Doc.Diff(text)
+                    viewer.say("Reloaded")
+                    rerender = true
+                .Err(error) => viewer.say("Cannot reload: $error")
+        if rerender:
+            let (fresh, entries) = document_lines(&current, &view, viewer.content_width())
+            viewer.set_lines(fresh, entries)
+            dirty = true
+        if viewer.tick():
+            dirty = true
+        if dirty:
+            _ := term.write(viewer.frame(&view.theme.markdown))
+    _ := term.screen(false, false)
+
+tests:
+    use pkg.theme.{base_dark_markdown}
+
+    fn bytes(text: string) -> List[u8]:
+        text.bytes().collect()
+
+    fn viewer_with(count: usize) -> Viewer:
+        let mut v = Viewer { rows: 11, cols: 60 }
+        v.set_lines([for i in 0..count => Line::raw("line $i")], [])
+        v
+
+    it("decodes keys, arrows, pages and wheel events"):
+        assert_equal(parse_keys(bytes("jq")), [Key.Char('j'), Key.Char('q')])
+        assert_equal(
+            parse_keys(bytes("\u{1b}[A\u{1b}[B\u{1b}[5~\u{1b}[6~\u{1b}OH")),
+            [Key.Up, Key.Down, Key.PageUp, Key.PageDown, Key.Home],
+        )
+        assert_equal(
+            parse_keys(bytes("\u{1b}[<64;10;5M\u{1b}[<65;10;5M")),
+            [Key.WheelUp, Key.WheelDown],
+        )
+        assert_equal(parse_keys(bytes("\u{1b}")), [Key.Esc])
+        assert_equal(parse_keys([3, 6, 13]), [Key.Ctrl(99), Key.Ctrl(102), Key.Enter])
+        assert_equal(parse_keys(bytes("é")), [Key.Char('é')])
+
+    it("scrolls within bounds"):
+        let mut v = viewer_with(30)
+        _ := v.handle(.Char('j'))
+        assert_equal(v.top, 1)
+        _ := v.handle(.Char('G'))
+        assert_equal(v.top, 20)
+        _ := v.handle(.Char('d'))
+        assert_equal(v.top, 20)
+        _ := v.handle(.Char('g'))
+        _ := v.handle(.Char('k'))
+        assert_equal(v.top, 0)
+        assert_equal(v.handle(.Char('q')), Effect.Quit)
+
+    it("searches and steps through matches"):
+        let mut v = viewer_with(30)
+        for key in parse_keys(bytes("/line 2\r")):
+            _ := v.handle(key)
+        assert_equal(v.mode, Mode.Normal)
+        assert_equal(v.top, 2)
+        _ := v.handle(.Char('n'))
+        assert_equal(v.top, 20)
+        _ := v.handle(.Char('N'))
+        assert_equal(v.top, 2)
+
+    it("searches text that is not ASCII"):
+        let mut v = Viewer { rows: 11, cols: 60 }
+        v.set_lines([Line::raw("Café — CRÈME"), Line::raw("plain")], [])
+        for key in parse_keys(bytes("/crÈme\r")):
+            _ := v.handle(key)
+        assert(v.frame(&base_dark_markdown()).contains("Café"))
+
+    it("steps through matches below the last scroll position"):
+        let mut v = viewer_with(30)
+        for key in parse_keys(bytes("/line 2\r")):
+            _ := v.handle(key)
+        _ := v.handle(.Char('G'))
+        for key in parse_keys(bytes("/line 2\r")):
+            _ := v.handle(key)
+        _ := v.handle(.Char('n'))
+        _ := v.handle(.Char('n'))
+        # "line 2" matches lines 2 and 20-29; the search from the end starts
+        # at line 20 ([2/11]), and each n steps on although the view cannot
+        # scroll below line 20.
+        assert_equal(v.flash, "[4/11] line 2")
+
+    it("goes to a line"):
+        let mut v = viewer_with(30)
+        for key in parse_keys(bytes(":15\r")):
+            _ := v.handle(key)
+        assert_equal(v.top, 14)
+
+    it("jumps between headings"):
+        let mut v = viewer_with(60)
+        v.toc = [
+            TocEntry { level: 1, title: "A", line: 0 },
+            TocEntry { level: 2, title: "B", line: 25 },
+            TocEntry { level: 2, title: "C", line: 40 },
+        ]
+        _ := v.handle(.Char('J'))
+        assert_equal(v.top, 25)
+        _ := v.handle(.Char('J'))
+        assert_equal(v.top, 40)
+        _ := v.handle(.Char('K'))
+        assert_equal(v.top, 25)
+        assert_equal(v.handle(.Char('t')), Effect.Rerender)
+
+    it("draws a frame with the status bar and search highlight"):
+        let mut v = viewer_with(30)
+        v.title = "notes.md"
+        v.query = "line 3"
+        v.find_matches()
+        frame := v.frame(&base_dark_markdown())
+        assert(frame.contains("line 0"))
+        assert(frame.contains("notes.md"))
+        assert(frame.contains("L1/30"))
+        assert(frame.starts_with("\u{1b}[?2026h"))

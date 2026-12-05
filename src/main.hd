@@ -1,6 +1,6 @@
 ## leaf (hd port): render Markdown or a git diff to the terminal, as `leaf --inline` does.
 
-use pkg.app.{render_diff_inline, render_inline}
+use pkg.app.{Doc, View, render_diff_inline, render_inline}
 use pkg.config.{
     CliOverrides,
     load_config,
@@ -19,6 +19,8 @@ use pkg.diff.{
     run_git_diff,
 }
 use pkg.style.Format
+use pkg.term.Terminal
+use pkg.tui.run
 use std.cli.{Arg, ArgParser, Args, Parsed, args}
 use std.console.{ConsoleInput, eprintln, print, read_all}
 use std.fs.{FsRead, read_text, stat}
@@ -50,6 +52,7 @@ struct Cli:
     version: bool = false
     diff: DiffSpec? = .None
     diff_spec_explicit: bool = false
+    inline_given: bool = false
 
 fn all_digits(s: string) -> bool:
     if s.is_empty():
@@ -182,6 +185,7 @@ fn cli_from(parsed: Parsed) -> Result[Cli, string]:
         cli.code_line_numbers = .Some(false)
     cli.version = parsed.flag("version")
     cli.toc = parsed.flag("toc")
+    cli.inline_given = parsed.value("inline").is_some()
     match parsed.value("inline"):
         .Some(spec) =>
             if is_inline_spec(spec):
@@ -213,7 +217,7 @@ fn fail(message: string) -> ExitCode $ Console:
     eprintln("Error: $message")
     ExitCode(1)
 
-pub fn main!() -> ExitCode $ Args + Console + ConsoleInput + FsRead + Env + Process:
+pub fn main!() -> ExitCode $ Args + Console + ConsoleInput + FsRead + Env + Process + Terminal:
     parsed := match parser().parse(rewrite_diff_args(args())):
         .Ok(p) => p
         .Err(error) => return error.exit()
@@ -241,6 +245,19 @@ pub fn main!() -> ExitCode $ Args + Console + ConsoleInput + FsRead + Env + Proc
         .Auto =>
             if no_color: Format.Plain else: Format.Ansi
     line_numbers := resolve_main_line_numbers(config.main_line_numbers)
+    code_numbers := cli.code_line_numbers.unwrap_or(
+        resolve_code_line_numbers(config.code_line_numbers),
+    )
+    # Full screen when writing to a terminal, unless asked for inline output.
+    interactive := !cli.inline_given && !cli.toc && $.use(Terminal).is_tty(1)
+    view := View {
+        theme: resolved.app,
+        diff_theme: resolved.diff,
+        code_line_numbers: code_numbers,
+        diff_line_numbers: line_numbers,
+        link_marker: resolve_hyper_link_prefix(&config),
+    }
+    max_width := resolve_width(cli.width, config.width)
     # `--diff`: run git, with the positional as a path filter or second revision.
     match cli.diff:
         .Some(spec0) =>
@@ -255,7 +272,10 @@ pub fn main!() -> ExitCode $ Args + Console + ConsoleInput + FsRead + Env + Proc
             src := match run_git_diff!(&spec):
                 .Ok(text) => text
                 .Err(message) => return fail(message)
-            print(render_diff_inline(src, &resolved.diff, width, format, line_numbers))
+            if interactive:
+                run!(Doc.Diff(src), view, "git diff", "", max_width)
+            else:
+                print(render_diff_inline(src, &resolved.diff, width, format, line_numbers))
             return ExitCode(0)
         .None => pass
     let (src, ext) = match cli.file:
@@ -270,12 +290,16 @@ pub fn main!() -> ExitCode $ Args + Console + ConsoleInput + FsRead + Env + Proc
     if src.is_empty() && ext.is_empty() && cli.file.unwrap_or("-") == "-":
         println("No content to display")
         return ExitCode(0)
-    if !cli.toc && is_diff_input(ext, false, src):
+    is_diff := !cli.toc && is_diff_input(ext, false, src)
+    if interactive:
+        path := cli.file.unwrap_or("-")
+        title := if path == "-": "stdin" else: Path(path).file_name().unwrap_or(path)
+        doc := if is_diff: Doc.Diff(src) else: Doc.Markdown(src, ext)
+        run!(doc, view, title, if path == "-": "" else: path, max_width)
+        return ExitCode(0)
+    if is_diff:
         print(render_diff_inline(src, &resolved.diff, width, format, line_numbers))
         return ExitCode(0)
-    code_numbers := cli.code_line_numbers.unwrap_or(
-        resolve_code_line_numbers(config.code_line_numbers),
-    )
     print(
         render_inline(
             src,

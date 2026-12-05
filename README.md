@@ -1,19 +1,29 @@
 # leaf, in hd
 
-A port of [Leaf](https://github.com/RivoLink/leaf)'s Markdown renderer to
-[hd-lang](https://github.com/HerringtonDarkholme/hd-lang). It prints
-themed, wrapped Markdown to the terminal, as `leaf --inline` does, and adds
-a static git diff view and a `--toc` outline.
+A port of [Leaf](https://github.com/RivoLink/leaf), the terminal Markdown
+viewer, to [hd-lang](https://github.com/HerringtonDarkholme/hd-lang). In a
+terminal it opens a full-screen viewer; piped or with `--inline` it prints
+themed, wrapped Markdown as `leaf --inline` does. It also renders git diffs
+and a `--toc` outline.
 
 ![This README rendered by the hd port, in a light theme](images/preview.png)
 
-Leaf's interactive TUI is not ported: hd's host has no raw-mode key input,
-alternate screen, or terminal-size query.
+## Build
+
+The viewer talks to the terminal through a host capability with a C
+provider (`src/term/mod.hd`, `native/src/term.c`). Build it once per
+machine, and again after changing the trait:
+
+```sh
+hd build          # writes native/include/md-reader.h from the trait
+hd run build      # tasks/build.hd compiles native/<target-triple>/libleaf_term.*
+```
 
 ## Run
 
 ```sh
-hd run -- README.md                      # ANSI, width from --width / LEAF_WIDTH / COLUMNS / 80
+hd run -- README.md                      # full-screen viewer in a terminal
+hd run -- --inline README.md             # print instead; width from --width / LEAF_WIDTH / COLUMNS / 80
 hd run -- --inline plain:60 README.md    # Leaf's inline spec: [ansi|plain][:<width>]
 cat notes.md | hd run --
 hd run -- --theme forest README.md       # arctic, forest, ocean, solarized-dark, or a custom theme
@@ -21,6 +31,24 @@ hd run -- --toc README.md                # the heading outline
 hd run -- --diff                         # git diff (working tree); also: cached, <ref>, <ref> <path>
 hd run -- changes.patch                  # .diff/.patch files render as a diff
 ```
+
+### Viewer keys
+
+| Key | Action | Key | Action |
+| --- | --- | --- | --- |
+| `j`/`k`, arrows, wheel | scroll | `t` | toggle the TOC sidebar |
+| `d`/`u`, PgDn/PgUp | 20 lines | `J`/`K` (`D`/`U`) | next / previous heading |
+| space | a page | `1`-`9`, `0`+`1`-`9` | jump to a heading, from the start or end |
+| `g`/`G`, Home/End | top / bottom | `L` | toggle line numbers |
+| `/`, Ctrl+F | find; `n`/`N` next / previous | `M` | toggle mouse capture |
+| `:`, Ctrl+L | go to line | `w` / `r` | watch mode / reload |
+| `p` | show the file path | `?` | help |
+| `q`, Ctrl+C | quit | | |
+
+Input comes from `/dev/tty`, so `cat notes.md | hd run --` is still
+interactive. The terminal is restored on exit, on a crash and on
+SIGTERM/SIGHUP. Not yet ported from Leaf: the file pickers, opening an
+editor, link and code-block selection and copying, and the theme picker.
 
 It reads Leaf's own `config.toml` (`$XDG_CONFIG_HOME/leaf/` or
 `~/.config/leaf/`), custom theme files, and the `LEAF_*` environment

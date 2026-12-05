@@ -1,0 +1,78 @@
+## Build the C provider of the Terminal host trait (native/src/term.c) into
+## native/<target-triple>/, where `hd run` loads it. Run `hd build` first
+## when src/term/mod.hd changes: it rewrites native/include/md-reader.h.
+##
+##     hd run build
+use std.fs.{FsRead, FsWrite, create_dir_all, stat}
+use std.host.Sys
+use std.path.Path
+use std.process.{Command, ExitCode, Process}
+use std.console.eprintln
+
+## The Rust-style target triple hd looks for under native/.
+fn triple(os: string, arch: string) -> Result[(string, string), string]:
+    match os:
+        "macos" => .Ok(("$arch-apple-darwin", "libleaf_term.dylib"))
+        "linux" => .Ok(("$arch-unknown-linux-gnu", "libleaf_term.so"))
+        other => .Err("no C provider build for $other yet")
+
+pub fn main!() -> ExitCode $ Console + FsRead + FsWrite + Process + Sys:
+    sys := $.use(Sys)
+    let (target, library) = match triple(sys.os().unwrap_or("?"), sys.arch().unwrap_or("?")):
+        .Ok(found) => found
+        .Err(message) =>
+            eprintln("build: $message")
+            return ExitCode(1)
+    header := match stat!(Path("native/include/md-reader.h")):
+        .Ok(.Some(_)) => true
+        _ => false
+    if !header:
+        eprintln("build: native/include/md-reader.h is missing; run `hd build` first")
+        return ExitCode(1)
+    dir := Path("native").join(target)
+    match create_dir_all!(dir):
+        .Ok(_) => pass
+        .Err(error) =>
+            eprintln("build: cannot create $dir: $error")
+            return ExitCode(1)
+    out := dir.join(library)
+    command := Command {
+        program: "cc",
+        args: [
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-shared",
+            "-fPIC",
+            "-Inative/include",
+            "native/src/term.c",
+            "-o",
+            "$out",
+            "-lpthread",
+        ],
+    }
+    match command.run!():
+        .Ok(result) =>
+            if result.status != 0:
+                eprintln(result.stderr)
+                eprintln("build: cc failed with status ${result.status}")
+                return ExitCode(1)
+            if result.stderr != "":
+                eprintln(result.stderr)
+        .Err(error) =>
+            eprintln("build: cannot run cc: $error")
+            return ExitCode(1)
+    println("built $out")
+    ExitCode(0)
+
+tests:
+    it("maps the host to a target triple"):
+        assert_equal(
+            triple("macos", "aarch64"),
+            .Ok(("aarch64-apple-darwin", "libleaf_term.dylib")),
+        )
+        assert_equal(
+            triple("linux", "x86_64"),
+            .Ok(("x86_64-unknown-linux-gnu", "libleaf_term.so")),
+        )
+        assert(triple("windows", "x86_64").is_err())

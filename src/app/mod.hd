@@ -1,10 +1,11 @@
-## The inline pipeline shared by `main` and the tests: source in, printed text out.
+## The rendering pipeline shared by `main`, the interactive viewer and the
+## tests: source in, styled lines (or printed text) out.
 
-use pkg.diff.{DiffTheme, RenderOptions, parse_unified_diff, render_unified}
+use pkg.diff.{DiffTheme, RenderOptions, parse_unified_diff, preset_diff_theme, render_unified}
 use pkg.highlight.resolve_language
-use pkg.markdown.{Options, render, toc_lines}
+use pkg.markdown.{Options, TocEntry, render, toc_lines}
 use pkg.style.{Format, Line, is_blank_line, write_line}
-use pkg.theme.AppTheme
+use pkg.theme.{AppTheme, default_preset}
 use std.text.StringBuilder
 
 pub fn is_markdown_extension(ext: string) -> bool:
@@ -15,12 +16,58 @@ pub fn is_markdown_extension(ext: string) -> bool:
         "mkd" => true
         _ => false
 
-fn print_lines(lines: List[Line], format: Format, width: usize) -> string:
+## What to show: a Markdown (or code) document, or a unified diff.
+@derive(Eq, Debug)
+pub enum Doc:
+    ## `ext` is the file's extension without the dot; "" for standard input.
+    Markdown(src: string, ext: string)
+    Diff(src: string)
+
+## How to render a document.
+pub struct View:
+    pub theme: AppTheme
+    pub diff_theme: DiffTheme
+    pub code_line_numbers: bool = true
+    pub diff_line_numbers: bool = false
+    pub link_marker: string = "#"
+
+## The styled lines of `doc` at `width` columns, and its heading outline.
+## Trailing blank lines are dropped.
+pub fn document_lines(doc: &Doc, view: &View, width: usize) -> (List[Line], List[TocEntry]):
+    match *doc:
+        .Markdown(src, ext) =>
+            let source = src
+            let file_mode = false
+            if !ext.is_empty() && !is_markdown_extension(ext) && resolve_language(ext).is_some():
+                source = "````$ext\n$src\n````"
+                file_mode = true
+            opts := Options {
+                width: width,
+                theme: view.theme.markdown,
+                syntax_theme: view.theme.syntax_theme_name,
+                code_line_numbers: view.code_line_numbers,
+                file_mode: file_mode,
+                link_marker: view.link_marker,
+            }
+            rendered := render(source, opts)
+            (trim_trailing_blank(rendered.lines), rendered.toc)
+        .Diff(src) =>
+            lines := render_unified(
+                parse_unified_diff(src),
+                RenderOptions { width: width, line_numbers: view.diff_line_numbers },
+                &view.diff_theme,
+            )
+            (trim_trailing_blank(lines), [])
+
+fn trim_trailing_blank(lines: List[Line]) -> List[Line]:
     let mut kept = lines
     while kept.len() > 0 && is_blank_line(&kept[kept.len() - 1]):
         _ := kept.pop()
+    kept
+
+fn print_lines(lines: List[Line], format: Format, width: usize) -> string:
     out := StringBuilder::new()
-    for line in kept:
+    for line in trim_trailing_blank(lines):
         write_line(out, &line, format, width)
     out.build()
 
@@ -35,22 +82,14 @@ pub fn render_inline(
     toc: bool = false,
     link_marker: string = "#",
 ) -> string:
-    let source = src
-    let file_mode = false
-    if !ext.is_empty() && !is_markdown_extension(ext) && resolve_language(ext).is_some():
-        source = "````$ext\n$src\n````"
-        file_mode = true
-    opts := Options {
-        width: width,
-        theme: theme.markdown,
-        syntax_theme: theme.syntax_theme_name,
+    view := View {
+        theme: theme,
+        diff_theme: preset_diff_theme(default_preset()),
         code_line_numbers: code_line_numbers,
-        file_mode: file_mode,
         link_marker: link_marker,
     }
-    rendered := render(source, opts)
-    lines := if toc: toc_lines(&rendered.toc, &theme.markdown, width) else: rendered.lines
-    print_lines(lines, format, width)
+    let (lines, entries) = document_lines(&Doc.Markdown(src, ext), &view, width)
+    print_lines(if toc: toc_lines(&entries, &theme.markdown, width) else: lines, format, width)
 
 ## Render a unified git diff as Leaf's diff view, statically.
 pub fn render_diff_inline(

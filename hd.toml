@@ -8,8 +8,14 @@ Args = true
 FsRead = true
 Env = true
 Process = ["git"]
+"pkg.term.Terminal" = true
+
+[host]
+"term.Terminal" = { c = "leaf_term" }
 
 [dev-capabilities]
+Sys = ["os", "arch"]
+FsWrite = ["native"]
 Clock = true
 Process = true
 FsRead = true

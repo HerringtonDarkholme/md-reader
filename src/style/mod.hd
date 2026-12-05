@@ -202,6 +202,38 @@ pub fn write_line(out: *mut StringBuilder, line: &Line, format: Format, max_widt
         out.push(reset)
     out.push("\n")
 
+## Write `line` with ANSI styles, cut at `max_width` columns (no wrapping, no
+## newline). Returns the columns written.
+pub fn clip_line(out: *mut StringBuilder, line: &Line, max_width: usize) -> usize:
+    reset := "\u{1b}[0m"
+    let col = 0
+    for span in line.spans:
+        if col >= max_width:
+            break
+        fg := not_reset(span.style.fg)
+        bg := not_reset(span.style.bg)
+        mods := span.style.add
+        styled := fg.is_some() || bg.is_some() || mods != 0
+        if styled:
+            out.push(sgr(fg, bg, mods))
+        for (cluster, w) in clusters(span.content):
+            if col + w > max_width:
+                col = max_width
+                break
+            out.push(cluster)
+            col += w
+        if styled:
+            out.push(reset)
+    col
+
+## The SGR escape that starts `style`, or "" for the default style.
+pub fn style_escape(style: Style) -> string:
+    fg := not_reset(style.fg)
+    bg := not_reset(style.bg)
+    if fg.is_none() && bg.is_none() && style.add == 0:
+        return ""
+    sgr(fg, bg, style.add)
+
 tests:
     it("patch lets the newer style win and merges modifiers"):
         a := Style::fg(.Red).bold()
