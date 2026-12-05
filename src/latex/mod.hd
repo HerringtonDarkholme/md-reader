@@ -394,7 +394,7 @@ fn convert_script(input: string, brace_start: usize, superscript: bool) -> (stri
 
 fn render_cases(body: string, prefix_width: usize) -> string:
     let mut rows: List[string] = []
-    for r in body.split("\\\\"):
+    for r in body.split("\\\\").collect::[List[string]]():
         t := r.trim()
         if t != "":
             rows.push(t)

@@ -36,12 +36,12 @@ pub fn render(content: string, max_width: usize) -> string?:
 ## mmdflux's `render_diagram` for the kinds this port draws.
 fn render_diagram(text: string) -> string?:
     let first = ""
-    for line in text.lines():
+    for line in text.lines().collect::[List[string]]():
         t := line.trim()
         if t != "" && !t.starts_with("%%") && t != "---":
             first = t
             break
-    words := first.replace(";", " ").split_whitespace()
+    words := first.replace(";", " ").split_whitespace().collect::[List[string]]()
     let kind = if words.is_empty(): "" else: words[0]
     if kind == "graph" || kind == "flowchart":
         return flowchart.render(text)
@@ -52,7 +52,7 @@ fn render_diagram(text: string) -> string?:
 fn fits_width(rendered: string, max_width: usize) -> bool:
     if max_width == 0:
         return false
-    for line in rendered.lines():
+    for line in rendered.lines().collect::[List[string]]():
         if display_width(line) > max_width:
             return false
     true
@@ -67,7 +67,7 @@ fn first_whitespace(text: string) -> usize?:
     .None
 
 fn use_vertical_direction(content: string) -> string?:
-    let mut lines: List[string] = content.lines()
+    let mut lines: List[string] = content.lines().collect::[List[string]]()
     for (index, line) in lines.iter().enumerate():
         lead := leading_len(line)
         trimmed := line.trim_start()
@@ -78,7 +78,7 @@ fn use_vertical_direction(content: string) -> string?:
             continue
         after := trimmed.slice(keyword_end, trimmed.len())
         start := lead + keyword_end + leading_len(after)
-        words := line.slice(start, line.len()).split_whitespace()
+        words := line.slice(start, line.len()).split_whitespace().collect::[List[string]]()
         let .Some(word) = words.first() else:
             return .None
         let direction = word
@@ -101,7 +101,7 @@ fn horizontal_class_layout_cannot_fit(content: string, max_width: usize) -> bool
     let total = 0
     let card = 0
     let in_block = false
-    for (i, line) in content.lines().iter().enumerate():
+    for (i, line) in content.lines().collect::[List[string]]().iter().enumerate():
         if i == 0:
             continue
         trimmed := line.trim()
@@ -139,7 +139,7 @@ struct ClassBlock:
     members: List[string] = []
 
 fn looks_like_class_relationship(line: string) -> bool:
-    for part in line.split_whitespace():
+    for part in line.split_whitespace().collect::[List[string]]():
         if part.contains("--") || part.contains("..") || part.contains("<|") || part.contains("|>"):
             return true
     false
@@ -150,7 +150,7 @@ fn render_vertical_class_diagram(content: string, max_width: usize) -> string?:
     let mut classes: List[ClassBlock] = []
     let mut relationships: List[string] = []
     let current: ClassBlock? = .None
-    for (i, source_line) in content.lines().iter().enumerate():
+    for (i, source_line) in content.lines().collect::[List[string]]().iter().enumerate():
         if i == 0:
             continue
         line := source_line.trim()
@@ -236,7 +236,7 @@ fn push_prefixed_wrapped_text(
     cont_budget := if max_width > cw: max(max_width - cw, 1) else: 1
     let current = ""
     let first_line = true
-    words := text.split_whitespace()
+    words := text.split_whitespace().collect::[List[string]]()
     for word in words:
         budget := if first_line: first_budget else: cont_budget
         separator := if current == "": 0 else: 1
@@ -272,7 +272,7 @@ fn wrap_display_text(text: string, max_width: usize) -> List[string]:
     let mut lines: List[string] = []
     let current = ""
     let current_width = 0
-    for word in text.split_whitespace():
+    for word in text.split_whitespace().collect::[List[string]]():
         word_width := display_width(word)
         separator := if current == "": 0 else: 1
         if current_width + separator + word_width <= max_width:
@@ -310,7 +310,7 @@ fn wrap_display_text(text: string, max_width: usize) -> List[string]:
 fn render_pie(content: string) -> string?:
     let title = ""
     let mut entries: List[(string, f64)] = []
-    for raw in content.lines():
+    for raw in content.lines().collect::[List[string]]():
         line := raw.trim()
         if line == "":
             continue

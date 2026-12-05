@@ -1,0 +1,33 @@
+## The terminal, as a host capability: raw mode, size, resize and key input.
+## The C provider in native/src/term.c talks to /dev/tty, so standard input
+## may still be a pipe. Its `destroy` restores the terminal however the
+## program ends.
+
+@host
+pub trait Terminal:
+    ## Whether the given file descriptor (0, 1 or 2) is a terminal.
+    fn is_tty(&mut self, fd: i32) -> bool
+    ## Columns in the high 32 bits, rows in the low 32; -1 when unknown.
+    fn size(&mut self) -> i64
+    ## Whether the window changed size since the last call.
+    fn resized(&mut self) -> bool
+    ## Enter (true) or leave (false) the full-screen mode: raw input, the
+    ## alternate screen, a hidden cursor and, when `mouse`, mouse reports.
+    fn screen(&mut self, on: bool, mouse: bool) -> bool
+    ## Write text straight to the terminal.
+    fn write(&mut self, text: string) -> bool
+    ## The input bytes that arrive within `timeout_ms`; empty on timeout.
+    fn read!(&mut self, timeout_ms: i32) -> List[u8]
+
+## Columns and rows from `size`, or 80 x 24 when unknown.
+pub fn split_size(packed: i64) -> (usize, usize):
+    if packed <= 0:
+        return (80, 24)
+    cols := packed / 4294967296
+    rows := packed % 4294967296
+    (if cols > 0: usize(cols) else: 80, if rows > 0: usize(rows) else: 24)
+
+tests:
+    it("unpacks a size"):
+        assert_equal(split_size(120 * 4294967296 + 40), (120, 40))
+        assert_equal(split_size(-1), (80, 24))

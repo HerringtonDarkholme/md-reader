@@ -37,7 +37,7 @@ fn parse_hex_color(value: string) -> Color?:
 ## `rgb(r, g, b)`.
 fn parse_rgb_color(value: string) -> Color?:
     inner := value.trim().strip_prefix("rgb(")?.strip_suffix(")")?
-    parts := inner.split(",").map(fn(p): p.trim())
+    parts := inner.split(",").collect::[List[string]]().map(fn(p): p.trim())
     if parts.len() != 3:
         return .None
     .Some(

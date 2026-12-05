@@ -487,7 +487,7 @@ impl Renderer:
     fn push_latex_block(&mut self, content: string) -> void:
         theme := self.theme()
         rendered := latex.to_unicode(content)
-        all := rendered.lines()
+        all := rendered.lines().collect::[List[string]]()
         let start = 0
         while start < all.len() && all[start].trim().is_empty():
             start += 1
@@ -508,13 +508,13 @@ impl Renderer:
         max_w := if self.opts.width > pw + 4: self.opts.width - pw - 4 else: 0
         match mermaid.render(content, max_w):
             .Some(rendered) =>
-                lines := rendered.lines()
+                lines := rendered.lines().collect::[List[string]]()
                 styles := [for line in lines => [
                     Span::styled(line, Style::fg(theme.mermaid_block_fg)),
                 ]]
                 self.push_special_block(prefix, "mermaid", lines, false, true, styles)
             .None =>
-                lines := content.lines()
+                lines := content.lines().collect::[List[string]]()
                 styles := [for line in lines => mermaid.colorize_line(line, &theme)]
                 self.push_special_block(
                     prefix,

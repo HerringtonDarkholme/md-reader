@@ -164,7 +164,7 @@ fn parse_autonumber(line: string, compiler: &mut Compiler) -> bool:
     if rest.lower() == "off":
         compiler.numbering = false
         return true
-    parts := rest.split_whitespace()
+    parts := rest.split_whitespace().collect::[List[string]]()
     if parts.len() > 2:
         return false
     let .Ok(start) = parts[0].parse::[usize]() else:
@@ -211,7 +211,7 @@ fn parse_note(line: string, compiler: &Compiler) -> Result[Event?, string]:
     if names == "" || text == "":
         return .Ok(.None)
     let mut who: List[usize] = []
-    for name in names.split(","):
+    for name in names.split(",").collect::[List[string]]():
         n := name.trim()
         if n == "":
             continue
@@ -266,7 +266,7 @@ fn parse_message(line: string, compiler: &mut Compiler) -> bool:
 
 fn compile(source: string) -> Model?:
     let mut lines: List[string] = []
-    for raw in source.lines():
+    for raw in source.lines().collect::[List[string]]():
         lines.push(raw.trim())
     let i = 0
     if i < lines.len() && lines[i] == "---":

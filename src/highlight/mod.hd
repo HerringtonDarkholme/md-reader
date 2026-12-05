@@ -176,7 +176,7 @@ fn lex(syntax: string, state: &mut LexState, line: string, out: &mut List[Tok]) 
 fn split_lines(code: string) -> List[string]:
     if code.is_empty():
         return []
-    let mut lines = code.split("\n")
+    let mut lines = code.split("\n").collect::[List[string]]()
     if code.ends_with("\n"):
         _ := lines.pop()
     lines

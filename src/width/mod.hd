@@ -157,7 +157,7 @@ fn segment_width(text: string) -> usize:
 pub fn display_width(text: string) -> usize:
     if !text.contains("\t"):
         return segment_width(text)
-    parts := text.split("\t")
+    parts := text.split("\t").collect::[List[string]]()
     let width = 0
     for (i, part) in parts.iter().enumerate():
         width += segment_width(part)
@@ -169,7 +169,7 @@ pub fn display_width(text: string) -> usize:
 pub fn expand_tabs(text: string, start_width: usize) -> string:
     if !text.contains("\t"):
         return text
-    parts := text.split("\t")
+    parts := text.split("\t").collect::[List[string]]()
     out := StringBuilder::new()
     let width = start_width
     for (i, part) in parts.iter().enumerate():

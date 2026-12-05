@@ -27,7 +27,7 @@ enum WordDiffFormat:
 fn source_lines(src: string) -> List[string]:
     if src == "":
         return []
-    let mut pieces = src.split("\n")
+    let mut pieces = src.split("\n").collect::[List[string]]()
     if src.ends_with("\n"):
         _ := pieces.pop()
     pieces
@@ -43,7 +43,7 @@ fn first_char(line: string) -> char?:
     line.chars().next()
 
 fn word_diff_format(src: string) -> WordDiffFormat:
-    lines := src.lines()
+    lines := src.lines().collect::[List[string]]()
     let old_left: u32 = 0
     let new_left: u32 = 0
     let after_hunk_line = false
@@ -438,7 +438,7 @@ impl Parser:
             return
         match line.strip_prefix("index "):
             .Some(rest) =>
-                parts := rest.split_whitespace()
+                parts := rest.split_whitespace().collect::[List[string]]()
                 payload := parts.get(0).unwrap_or("")
                 mode := parts.get(1).unwrap_or("")
                 match payload.split_once(".."):
@@ -571,7 +571,7 @@ fn is_plain_diff_command(line: string) -> bool:
         return false
     let has_option = false
     let has_operand = false
-    for token in rest.split_whitespace():
+    for token in rest.split_whitespace().collect::[List[string]]():
         if token.starts_with("-"):
             has_option = true
         else:
@@ -584,7 +584,7 @@ fn plain_header_path(rest: string) -> string:
         _ => decode_header_path(rest)
 
 fn three_numbers(text: string, sep: string) -> List[i64]?:
-    parts := text.split(sep)
+    parts := text.split(sep).collect::[List[string]]()
     if parts.len() != 3:
         return .None
     let mut out: List[i64] = []
@@ -595,12 +595,12 @@ fn three_numbers(text: string, sep: string) -> List[i64]?:
     .Some(out)
 
 fn is_epoch_stamp(stamp: string) -> bool:
-    parts := stamp.split_whitespace()
+    parts := stamp.split_whitespace().collect::[List[string]]()
     if parts.len() < 2:
         return false
     let .Some(ymd) = three_numbers(parts[0], "-") else:
         return false
-    whole_seconds := parts[1].split(".")[0]
+    whole_seconds := parts[1].split(".").collect::[List[string]]()[0]
     let .Some(hms) = three_numbers(whole_seconds, ":") else:
         return false
     let (y, m, d) = (ymd[0], ymd[1], ymd[2])
@@ -666,7 +666,7 @@ fn decode_header_path(rest0: string) -> string:
     rest := rest0.trim_end()
     if rest.starts_with("\""):
         return decode_path(rest)
-    rest.split("\t")[0]
+    rest.split("\t").collect::[List[string]]()[0]
 
 fn decode_path(raw0: string) -> string:
     raw := raw0.trim_end()
@@ -842,7 +842,7 @@ pub fn parse_hunk_header(line: string) -> (HunkHeader, string)?:
     let old_last: (u32, u32)? = .None
     let minus_count = 0
     let new_range: (u32, u32)? = .None
-    for tok in range.split_whitespace():
+    for tok in range.split_whitespace().collect::[List[string]]():
         match tok.strip_prefix("-"):
             .Some(rest) =>
                 old_last = .Some(parse_range_pair(rest))
@@ -896,7 +896,7 @@ fn split_diff_git_paths(rest: string) -> (string, string):
         .Some(idx) =>
             return (strip_prefix(rest.slice(0, idx)), strip_prefix(rest.slice(idx + 1, rest.len())))
         .None => pass
-    tokens := rest.split_whitespace()
+    tokens := rest.split_whitespace().collect::[List[string]]()
     if tokens.len() >= 2:
         return (strip_prefix(tokens[tokens.len() - 2]), strip_prefix(tokens[tokens.len() - 1]))
     ("", "")

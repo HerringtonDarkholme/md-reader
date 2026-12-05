@@ -50,7 +50,7 @@ fn is_ascii_blank(line: string) -> bool:
 
 ## A git diff marker on the first nonblank line among the first 16.
 pub fn looks_like_diff(src: string) -> bool:
-    lines := src.split("\n")
+    lines := src.split("\n").collect::[List[string]]()
     let i = 0
     let scanned = 0
     while scanned < 16 && i < lines.len():
@@ -76,7 +76,7 @@ pub fn is_diff_input(ext: string, forced: bool, src: string) -> bool:
 ## code fence within the first 64 lines.
 pub fn stdin_looks_like_diff(src: string) -> bool:
     let mut lines: List[string] = []
-    for (n, raw) in src.split("\n").iter().enumerate():
+    for (n, raw) in src.split("\n").collect::[List[string]]().iter().enumerate():
         if n >= 64:
             break
         lines.push(raw.strip_suffix("\r").unwrap_or(raw))

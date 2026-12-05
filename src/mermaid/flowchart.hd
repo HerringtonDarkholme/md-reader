@@ -57,7 +57,7 @@ fn label_lines(raw: string) -> List[string]:
         text.replace("<br/>", "\n")
             .replace("<br>", "\n")
             .replace("<br />", "\n")
-            .split("\n")
+            .split("\n").collect::[List[string]]()
     ):
         lines.push(part.trim())
     lines
@@ -274,13 +274,13 @@ pub fn parse(source: string) -> Graph?:
     let mut statements: List[string] = []
     let direction = ""
     let header_seen = false
-    for raw in source.lines():
+    for raw in source.lines().collect::[List[string]]():
         line := raw.trim()
         if line == "" || line.starts_with("%%"):
             continue
         let body = line
         if !header_seen:
-            words := line.replace(";", " ").split_whitespace()
+            words := line.replace(";", " ").split_whitespace().collect::[List[string]]()
             if words.is_empty() || (words[0] != "graph" && words[0] != "flowchart"):
                 return .None
             header_seen = true
@@ -289,7 +289,7 @@ pub fn parse(source: string) -> Graph?:
                 .Some(found) => found
                 .None => continue
             body = line.slice(semi + 1, line.len())
-        for part in body.split(";"):
+        for part in body.split(";").collect::[List[string]]():
             s := part.trim()
             if s != "":
                 statements.push(s)
@@ -724,7 +724,7 @@ fn route(
         canvas.write_str(if tx > lw / 2: tx - lw / 2 else: 0, turn + 2, e.label)
 
 fn flip(text: string) -> string:
-    let mut lines = text.split("\n")
+    let mut lines = text.split("\n").collect::[List[string]]()
     lines.reverse()
     let mut out: List[string] = []
     for line in lines:

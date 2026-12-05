@@ -48,7 +48,7 @@ fn strip_quotes(s: string) -> string:
 
 fn parse_pairs(block: string) -> List[(string, string)]:
     let mut pairs: List[(string, string)] = []
-    lines := block.lines()
+    lines := block.lines().collect::[List[string]]()
     let i = 0
     while i < lines.len():
         trimmed := lines[i].trim()
@@ -133,7 +133,7 @@ fn parse_fence_line(line: string) -> Fence?:
 fn needs_normalization(src: string) -> bool:
     let in_fenced = false
     let fence_len = 0
-    for line in src.lines():
+    for line in src.lines().collect::[List[string]]():
         let .Some(fi) = parse_fence_line(line) else:
             continue
         if !in_fenced && !fi.info.is_empty():
@@ -150,7 +150,7 @@ fn needs_normalization(src: string) -> bool:
 pub fn normalize_code_fences(src: string) -> string:
     if !needs_normalization(src):
         return src
-    raw := src.lines()
+    raw := src.lines().collect::[List[string]]()
     let mut result = raw
     let changed = false
     let i = 0
