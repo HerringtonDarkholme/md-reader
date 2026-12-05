@@ -102,12 +102,20 @@ fn parent_of(dir: string) -> string?:
             .Some(if text == "": "/" else: text)
         .None => .None
 
+## Dot files and dot folders, listed only when hidden files are shown.
+pub fn is_hidden(name: string) -> bool:
+    name.starts_with(".")
+
 fn join(dir: string, name: string) -> string:
     if dir.ends_with("/"): dir + name else: dir + "/" + name
 
 ## The browser's rows for `dir`: "..", folders, then accepted files, each
-## group sorted by name.
-pub fn browse!(dir: string, extras: &List[string]) -> Result[List[Entry], string] $ FsRead:
+## group sorted by name; dot entries only with `show_hidden`.
+pub fn browse!(
+    dir: string,
+    extras: &List[string],
+    show_hidden: bool,
+) -> Result[List[Entry], string] $ FsRead:
     let mut out: List[Entry] = []
     match parent_of(dir):
         .Some(parent) => out.push(Entry::new("..", parent))
@@ -119,6 +127,8 @@ pub fn browse!(dir: string, extras: &List[string]) -> Result[List[Entry], string
     let mut files: List[Entry] = []
     for entry in entries:
         name := entry.path.file_name().unwrap_or("")
+        if !show_hidden && is_hidden(name):
+            continue
         match entry.kind:
             .Directory => dirs.push(Entry::new("$name/", join(dir, name)))
             .File =>
@@ -138,12 +148,14 @@ fn sort_key(label_lower: string) -> string:
     (if first.starts_with("."): "0" else: "1") + label_lower
 
 ## The fuzzy index built a batch of folders at a time, so the viewer can keep
-## handling keys while it runs: depth first, skipping build and VCS folders,
-## with Leaf's directory and file limits.
+## handling keys while it runs: depth first, skipping build and VCS folders
+## (and dot entries unless `show_hidden`), with Leaf's directory and file
+## limits.
 pub struct Indexer:
     dir: string
     prefix: string
     extras: List[string]
+    show_hidden: bool
     stack: List[string]
     pub entries: List[Entry] = []
     visited: usize = 0
@@ -152,8 +164,14 @@ pub struct Indexer:
     pub done: bool = false
 
 impl Indexer:
-    pub fn new(dir: string, extras: List[string]) -> Indexer:
-        Indexer { dir: dir, prefix: if dir.ends_with("/"): dir else: dir + "/", extras: extras, stack: [dir] }
+    pub fn new(dir: string, extras: List[string], show_hidden: bool) -> Indexer:
+        Indexer {
+            dir: dir,
+            prefix: if dir.ends_with("/"): dir else: dir + "/",
+            extras: extras,
+            show_hidden: show_hidden,
+            stack: [dir],
+        }
 
     ## Index up to `budget` folders; an error only for the root folder.
     pub fn step!(&mut self, budget: usize) -> Result[void, string] $ FsRead:
@@ -179,6 +197,8 @@ impl Indexer:
             let mut files: List[Entry] = []
             for entry in entries:
                 name := entry.path.file_name().unwrap_or("")
+                if !self.show_hidden && is_hidden(name):
+                    continue
                 full := join(current, name)
                 match entry.kind:
                     .Directory =>
@@ -189,7 +209,9 @@ impl Indexer:
                             if self.indexed >= MAX_FILES():
                                 self.truncated = .Some(.File)
                                 break
-                            files.push(Entry::new(full.strip_prefix(self.prefix).unwrap_or(full), full))
+                            files.push(
+                                Entry::new(full.strip_prefix(self.prefix).unwrap_or(full), full),
+                            )
                             self.indexed += 1
                     _ => pass
             files.sort_by_key(fn(e): sort_key(e.label_lower))
@@ -204,8 +226,12 @@ impl Indexer:
         .Ok(())
 
 ## The whole fuzzy index at once.
-pub fn index!(dir: string, extras: &List[string]) -> Result[(List[Entry], Truncation?), string] $ FsRead:
-    let mut ix = Indexer::new(dir, *extras)
+pub fn index!(
+    dir: string,
+    extras: &List[string],
+    show_hidden: bool,
+) -> Result[(List[Entry], Truncation?), string] $ FsRead:
+    let mut ix = Indexer::new(dir, *extras, show_hidden)
     while !ix.done:
         ix.step!(64)?
     .Ok((ix.entries, ix.truncated))
@@ -368,8 +394,36 @@ impl Picker:
         self.refresh()
 
 tests:
+    use std.fs.{FsWrite, MemoryFs, create_dir_all, write_text}
+
     fn entries(labels: List[string]) -> List[Entry]:
         [for l in labels => Entry::new(l, "/root/$l")]
+
+    fn hidden_tree!() -> *mut MemoryFs:
+        fs := MemoryFs::new()
+        $.with(FsWrite=fs):
+            for path in [
+                "/r/a.md",
+                "/r/.notes.md",
+                "/r/.github/ci.md",
+                "/r/docs/b.md",
+                "/r/docs/.draft.md",
+            ]:
+                _ := create_dir_all!(Path(path).parent().unwrap_or(Path("/")))
+                _ := write_text!(Path(path), "x")
+        fs
+
+    it("skips dot files and folders unless hidden files are shown"):
+        fs := hidden_tree!()
+        $.with(FsRead=fs):
+            let (found, _) = index!("/r", &[], false).unwrap_or(([], .None))
+            assert_equal([for e in found => e.label], ["a.md", "docs/b.md"])
+            let (all, _) = index!("/r", &[], true).unwrap_or(([], .None))
+            assert_equal(all.len(), 5)
+            shown := [for e in browse!("/r", &[], false).unwrap_or([]) => e.label]
+            assert_equal(shown, ["..", "docs/", "a.md"])
+            every := [for e in browse!("/r", &[], true).unwrap_or([]) => e.label]
+            assert_equal(every, ["..", ".github/", "docs/", ".notes.md", "a.md"])
 
     it("accepts Markdown and configured extras"):
         assert(accepted("a.md", &[]))

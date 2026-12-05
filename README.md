@@ -51,9 +51,10 @@ hd run -- changes.patch                  # .diff/.patch files render as a diff
 
 Input comes from `/dev/tty`, so `cat notes.md | hd run --` is still
 interactive. The terminal is restored on exit, on a crash and on
-SIGTERM/SIGHUP. In the pickers: type to filter (fuzzy), arrows or Ctrl+J/K
-to move, Enter to open, Backspace for the parent folder (browser), Esc to
-clear the query or close. Not yet ported from Leaf: the history picker,
+SIGTERM/SIGHUP. In the pickers: type to filter (fuzzy), arrows, Ctrl+J/K
+or Ctrl+N/P to move, Enter to open, Backspace for the parent folder
+(browser), Esc to clear the query or close. Dot files and dot folders are
+left out; Ctrl+H shows or hides them. Not yet ported from Leaf: the history picker,
 the theme and editor pickers, opening an editor, and link and code-block
 selection and copying.
 

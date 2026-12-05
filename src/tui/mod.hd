@@ -127,7 +127,7 @@ pub fn parse_keys(bytes: List[u8]) -> List[Key]:
             continue
         if b == 13 || b == 10:
             keys.push(.Enter)
-        else if b == 127 || b == 8:
+        else if b == 127:
             keys.push(.Backspace)
         else if b == 9:
             keys.push(.Tab)
@@ -170,6 +170,8 @@ pub enum Effect:
     OpenPicker(mode: PickMode)
     ## Show this folder in the browser picker.
     Browse(dir: string)
+    ## Hidden files were toggled: list the open picker again.
+    ReloadPicker
     ## Load this file.
     Open(path: string)
 
@@ -201,6 +203,8 @@ pub struct Viewer:
     pub picker: Picker? = .None
     ## False until a document is loaded (the viewer may start in the picker).
     pub has_content: bool = true
+    ## The pickers list dot files and folders (toggled with Ctrl+H).
+    pub show_hidden: bool = false
 
 ## Lowercase ASCII letters only, so byte offsets stay the same for search.
 fn ascii_lower(text: string) -> string:
@@ -511,6 +515,10 @@ impl Viewer:
         self.picker = .None
         .Redraw
 
+    fn toggle_hidden(&mut self) -> Effect:
+        self.show_hidden = !self.show_hidden
+        .ReloadPicker
+
     ## Keys while the file picker is open (Leaf's runtime/keyboard.rs).
     fn picker_key(&mut self, key: Key) -> Effect:
         let .Some(open) = self.picker else:
@@ -522,8 +530,9 @@ impl Viewer:
             return match key:
                 .Ctrl(99) => self.leave_picker()
                 .Ctrl(113) => self.leave_picker()
-                .Ctrl(112) => if self.has_content: self.leave_picker() else: .Nothing
-                .Char('P') => if self.has_content: self.leave_picker() else: .Nothing
+                .Char('P') =>
+                    if self.has_content: self.leave_picker() else: .Nothing
+                .Ctrl(104) => self.toggle_hidden()
                 _ => .Nothing
         let effect = Effect.Redraw
         match key:
@@ -543,10 +552,10 @@ impl Viewer:
             .Up => p.move_up()
             .Ctrl(106) => p.move_down()
             .Ctrl(107) => p.move_up()
-            .Ctrl(112) =>
-                if !browser && self.has_content:
-                    return self.leave_picker()
-                effect = .Nothing
+            # Ctrl+N / Ctrl+P, as in readline and fzf.
+            .Ctrl(110) => p.move_down()
+            .Ctrl(112) => p.move_up()
+            .Ctrl(104) => return self.toggle_hidden()
             .Backspace =>
                 if browser: effect = .Browse(parent_dir(p.dir)) else: p.pop_query()
             .Left =>
@@ -569,6 +578,14 @@ impl Viewer:
             _ => effect = .Nothing
         self.picker = .Some(p)
         effect
+
+    fn erase_prompt(&mut self, input: string, search: bool) -> Effect:
+        let shorter = input
+        match input.char_indices().last():
+            .Some((at, _)) => shorter = input.slice(0, at)
+            .None => pass
+        self.mode = if search: .Search(shorter) else: .Goto(shorter)
+        .Redraw
 
     fn edit_prompt(&mut self, key: Key, input: string, search: bool) -> Effect:
         match key:
@@ -593,13 +610,10 @@ impl Viewer:
                             if input.trim() != "":
                                 self.say("Not a line number: $input")
                 .Redraw
-            .Backspace =>
-                let shorter = input
-                match input.char_indices().last():
-                    .Some((at, _)) => shorter = input.slice(0, at)
-                    .None => pass
-                self.mode = if search: .Search(shorter) else: .Goto(shorter)
-                .Redraw
+            .Backspace => self.erase_prompt(input, search)
+            # Ctrl+H erases too, as in readline (and for terminals whose
+            # Backspace sends it).
+            .Ctrl(104) => self.erase_prompt(input, search)
             .Char(c) =>
                 if !search && !c.is_ascii_digit():
                     return .Nothing
@@ -766,7 +780,11 @@ impl Viewer:
                 Style::fg(theme.code_label),
             ),
         )
-        title := "─ Files "
+        long_title := if self.show_hidden:
+            "─ Files · hidden shown (ctrl+h) "
+        else:
+            "─ Files · hidden off (ctrl+h) "
+        title := if width > 2 + display_width(long_title): long_title else: "─ Files "
         let mut rows: List[string] = [
             styled(
                 "┌"
@@ -857,6 +875,7 @@ impl Viewer:
             "M            toggle mouse capture",
             "w / r        watch mode / reload",
             "p            show file path",
+            "Ctrl+H       picker: hidden files",
             "q Ctrl+C     quit",
         ]
         inner := 34
@@ -946,8 +965,12 @@ pub struct Start:
     pub extras: List[string] = []
     pub max_width: usize? = .None
 
-fn open_browser!(dir: string, extras: &List[string]) -> Result[Picker, string] $ FsRead:
-    .Ok(Picker::new(.Browser, dir, browse!(dir, extras)?, .None))
+fn open_browser!(
+    dir: string,
+    extras: &List[string],
+    show_hidden: bool,
+) -> Result[Picker, string] $ FsRead:
+    .Ok(Picker::new(.Browser, dir, browse!(dir, extras, show_hidden)?, .None))
 
 fn file_name(path: string) -> string:
     Path(path).file_name().unwrap_or(path)
@@ -974,11 +997,11 @@ pub fn run!(start: Start, view: View) -> void $ FsRead + Terminal:
     let pending_query = start.query
     match first_picker:
         .Some(.Browser) =>
-            match open_browser!(start.picker_dir, &start.extras):
+            match open_browser!(start.picker_dir, &start.extras, viewer.show_hidden):
                 .Ok(p) => viewer.picker = .Some(p)
                 .Err(error) => viewer.say("Cannot open ${start.picker_dir}: $error")
         .Some(.Fuzzy) =>
-            indexer = .Some(Indexer::new(start.picker_dir, start.extras))
+            indexer = .Some(Indexer::new(start.picker_dir, start.extras, viewer.show_hidden))
             viewer.picker = .Some(Picker { mode: .Fuzzy, dir: start.picker_dir, loading: true })
         .None => pass
     _ := term.screen(true, viewer.mouse)
@@ -1002,20 +1025,43 @@ pub fn run!(start: Start, view: View) -> void $ FsRead + Terminal:
                     _ := term.screen(true, on)
                     dirty = true
                 .OpenPicker(.Browser) =>
-                    match open_browser!(start.picker_dir, &start.extras):
+                    match open_browser!(start.picker_dir, &start.extras, viewer.show_hidden):
                         .Ok(p) => viewer.picker = .Some(p)
                         .Err(error) => viewer.say("Cannot open ${start.picker_dir}: $error")
                     dirty = true
                 .OpenPicker(.Fuzzy) =>
-                    indexer = .Some(Indexer::new(start.picker_dir, start.extras))
+                    indexer = .Some(
+                        Indexer::new(start.picker_dir, start.extras, viewer.show_hidden),
+                    )
                     pending_query = ""
-                    viewer.picker = .Some(Picker { mode: .Fuzzy, dir: start.picker_dir, loading: true })
+                    viewer.picker = .Some(
+                        Picker { mode: .Fuzzy, dir: start.picker_dir, loading: true },
+                    )
                     dirty = true
                 .Browse(dir) =>
-                    match browse!(dir, &start.extras):
+                    match browse!(dir, &start.extras, viewer.show_hidden):
                         .Ok(entries) =>
                             viewer.picker = .Some(Picker::new(.Browser, dir, entries, .None))
                         .Err(error) => viewer.say("Cannot open $dir: $error")
+                    dirty = true
+                .ReloadPicker =>
+                    match viewer.picker:
+                        .Some(p) =>
+                            if p.mode == .Browser:
+                                match open_browser!(p.dir, &start.extras, viewer.show_hidden):
+                                    .Ok(fresh) => viewer.picker = .Some(fresh)
+                                    .Err(error) => viewer.say("Cannot open ${p.dir}: $error")
+                            else:
+                                # Index again, keeping what was typed.
+                                if !p.loading:
+                                    pending_query = p.query
+                                indexer = .Some(
+                                    Indexer::new(p.dir, start.extras, viewer.show_hidden),
+                                )
+                                viewer.picker = .Some(
+                                    Picker { mode: .Fuzzy, dir: p.dir, loading: true },
+                                )
+                        .None => pass
                     dirty = true
                 .Open(path) => load = .Some(path)
                 .Nothing => pass
@@ -1036,7 +1082,12 @@ pub fn run!(start: Start, view: View) -> void $ FsRead + Terminal:
                     match ix.step!(32):
                         .Ok(_) =>
                             if ix.done:
-                                let mut p = Picker::new(.Fuzzy, start.picker_dir, ix.entries, ix.truncated)
+                                let mut p = Picker::new(
+                                    .Fuzzy,
+                                    start.picker_dir,
+                                    ix.entries,
+                                    ix.truncated,
+                                )
                                 for c in pending_query.chars():
                                     p.push_query(c)
                                 viewer.picker = .Some(p)
@@ -1212,6 +1263,33 @@ tests:
         assert_equal(v.handle(.Enter), Effect.Browse("/r/docs"))
         assert_equal(v.handle(.Backspace), Effect.Browse("/"))
         assert_equal(v.handle(.Char('q')), Effect.Quit)
+
+    it("moves with Ctrl+N and Ctrl+P instead of closing"):
+        let mut v = picker_viewer(.Fuzzy, true)
+        assert_equal(v.handle(.Ctrl(110)), Effect.Redraw)
+        _ := v.handle(.Ctrl(110))
+        assert_equal(v.picker.map(fn(p): p.index), .Some(2))
+        assert_equal(v.handle(.Ctrl(112)), Effect.Redraw)
+        assert_equal(v.picker.map(fn(p): p.index), .Some(1))
+        assert(v.picker.is_some())
+
+    it("toggles hidden files in the picker with Ctrl+H"):
+        assert_equal(parse_keys([8, 127]), [Key.Ctrl(104), Key.Backspace])
+        let mut v = picker_viewer(.Fuzzy, true)
+        assert(!v.show_hidden)
+        assert(v.frame(&base_dark_markdown()).contains("hidden off"))
+        assert_equal(v.handle(.Ctrl(104)), Effect.ReloadPicker)
+        assert(v.show_hidden)
+        assert(v.frame(&base_dark_markdown()).contains("hidden shown"))
+        assert_equal(v.handle(.Ctrl(104)), Effect.ReloadPicker)
+        assert(!v.show_hidden)
+
+    it("erases in prompts with Ctrl+H"):
+        let mut v = viewer_with(30)
+        for key in parse_keys(bytes(":15")):
+            _ := v.handle(key)
+        _ := v.handle(.Ctrl(104))
+        assert_equal(v.mode, Mode.Goto("1"))
 
     it("draws the picker popup"):
         v := picker_viewer(.Fuzzy, true)
