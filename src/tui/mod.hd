@@ -4,7 +4,9 @@
 ## capability; the rest is plain state and functions, tested with a fake.
 
 use pkg.app.{Doc, View, document_lines}
+use pkg.diff.is_diff_input
 use pkg.markdown.{TocEntry, toc_levels}
+use pkg.picker.{Mode as PickMode, Picker, browse, index, truncation_message}
 use pkg.style.{BOLD, Line, REVERSED, Span, Style, clip_line, style_escape}
 use pkg.term.{Terminal, split_size}
 use pkg.theme.MarkdownTheme
@@ -164,6 +166,12 @@ pub enum Effect:
     Reload
     Mouse(on: bool)
     Quit
+    ## Open the file picker in this mode, on the picker's folder.
+    OpenPicker(mode: PickMode)
+    ## Show this folder in the browser picker.
+    Browse(dir: string)
+    ## Load this file.
+    Open(path: string)
 
 ## The viewer's state.
 pub struct Viewer:
@@ -189,6 +197,10 @@ pub struct Viewer:
     stepping: bool = false
     ## The configured maximum content width, if any.
     pub max_width: usize? = .None
+    ## The open file picker, if any.
+    pub picker: Picker? = .None
+    ## False until a document is loaded (the viewer may start in the picker).
+    pub has_content: bool = true
 
 ## Lowercase ASCII letters only, so byte offsets stay the same for search.
 fn ascii_lower(text: string) -> string:
@@ -364,6 +376,8 @@ impl Viewer:
             .Search(input) => return self.edit_prompt(key, input, true)
             .Goto(input) => return self.edit_prompt(key, input, false)
             .Normal => pass
+        if self.picker.is_some():
+            return self.picker_key(key)
         zero := self.zero_prefix
         self.zero_prefix = false
         match key:
@@ -464,6 +478,8 @@ impl Viewer:
             .Char('N') =>
                 self.jump_to_match(false)
                 .Redraw
+            .Ctrl(112) => .OpenPicker(.Fuzzy)
+            .Char('P') => .OpenPicker(.Browser)
             .Char('p') =>
                 self.say(if self.path == "": "stdin" else: self.path)
                 .Redraw
@@ -487,6 +503,64 @@ impl Viewer:
                         .Nothing
                     .None => .Nothing
             _ => .Nothing
+
+    ## Close the picker, or quit when there is no document to go back to.
+    fn leave_picker(&mut self) -> Effect:
+        if !self.has_content:
+            return .Quit
+        self.picker = .None
+        .Redraw
+
+    ## Keys while the file picker is open (Leaf's runtime/keyboard.rs).
+    fn picker_key(&mut self, key: Key) -> Effect:
+        let .Some(open) = self.picker else:
+            return .Nothing
+        let mut p = open
+        browser := p.mode == .Browser
+        let effect = Effect.Redraw
+        match key:
+            .Char('?') => self.mode = .Help
+            .Enter =>
+                match p.selected():
+                    .Some(entry) =>
+                        effect = if browser && entry.is_dir():
+                            .Browse(entry.path)
+                        else:
+                            .Open(entry.path)
+                    .None => effect = .Nothing
+            .Ctrl(99) => return self.leave_picker()
+            .Esc =>
+                if !browser && p.query != "": p.clear_query() else: return self.leave_picker()
+            .Down => p.move_down()
+            .Up => p.move_up()
+            .Ctrl(106) => p.move_down()
+            .Ctrl(107) => p.move_up()
+            .Ctrl(112) =>
+                if !browser && self.has_content:
+                    return self.leave_picker()
+                effect = .Nothing
+            .Backspace =>
+                if browser: effect = .Browse(parent_dir(p.dir)) else: p.pop_query()
+            .Left =>
+                if browser:
+                    effect = .Browse(parent_dir(p.dir))
+            .Char(c) =>
+                if browser:
+                    match c:
+                        'q' => return self.leave_picker()
+                        'P' =>
+                            if self.has_content:
+                                return self.leave_picker()
+                            effect = .Nothing
+                        'j' => p.move_down()
+                        'k' => p.move_up()
+                        'h' => effect = .Browse(parent_dir(p.dir))
+                        _ => effect = .Nothing
+                else:
+                    p.push_query(c)
+            _ => effect = .Nothing
+        self.picker = .Some(p)
+        effect
 
     fn edit_prompt(&mut self, key: Key, input: string, search: bool) -> Effect:
         match key:
@@ -564,7 +638,143 @@ fn toc_label(entry: &TocEntry, root: u8, index: usize, width: usize) -> string:
     else:
         pad_to("     • ${entry.title}", width)
 
+fn parent_dir(dir: string) -> string:
+    match Path(dir).parent():
+        .Some(p) =>
+            text := "$p"
+            if text == "": "/" else: text
+        .None => dir
+
+## A picker label with its matched characters highlighted, one escape
+## sequence per run of matched or unmatched characters.
+fn picker_label(label: string, positions: &List[usize], base: Style, hit: Style) -> string:
+    out := StringBuilder::new()
+    let run = StringBuilder::new()
+    let run_hit = false
+    let any = false
+    for (i, c) in label.chars().enumerate():
+        is_hit := positions.contains(&i)
+        if any && is_hit != run_hit:
+            out.push(styled(run.build(), if run_hit: hit else: base))
+            run = StringBuilder::new()
+        run.push_char(c)
+        run_hit = is_hit
+        any = true
+    if any:
+        out.push(styled(run.build(), if run_hit: hit else: base))
+    out.build()
+
+fn picker_footer(has_content: bool, fuzzy: bool) -> string:
+    items := if fuzzy:
+        [
+            "↑/↓ move",
+            "<char> filter",
+            "enter open",
+            "esc clear",
+            if has_content: "ctrl+c close" else: "ctrl+c quit"
+        ]
+    else:
+        ["↑/↓ move", "enter open", "bsp parent", if has_content: "ctrl+c close" else: "q quit"]
+    items.join("  │  ")
+
 impl Viewer:
+    ## The picker popup (Leaf's render/popup_picker.rs): its rows, each the
+    ## popup's full width, and where the popup's top-left corner goes.
+    fn picker_popup(&self, theme: &MarkdownTheme) -> (List[string], usize, usize):
+        let .Some(p) = self.picker else:
+            return ([], 0, 0)
+        width := if self.cols > 80: 78 else if self.cols > 4: self.cols - 2 else: 1
+        height := if self.rows > 21: 20 else if self.rows > 3: self.rows - 1 else: 1
+        inner := if width > 4: width - 4 else: 1
+        border := Style::fg(theme.code_frame)
+        dim := Style::fg(theme.blockquote_text)
+        fuzzy := p.mode == .Fuzzy
+        let mut body: List[string] = [
+            styled(pad_to("Open a Markdown file", inner), Style::fg(theme.heading_2).bold()),
+            styled("Dir: ", Style::fg(theme.code_label))
+            + styled(pad_to(p.dir, if inner > 5: inner - 5 else: 0), dim)
+        ]
+        if fuzzy:
+            query_text := if p.query == "": " type to filter " else: " ${p.query} "
+            query_style := Style::fg(if p.query == "": theme.blockquote_text else: theme.text)
+                .with_bg(theme.inline_code_bg)
+            qw := display_width(query_text)
+            body.push(
+                styled("Query: ", Style::fg(theme.code_label))
+                + styled(query_text, query_style)
+                + " ".repeat(if inner > 7 + qw: inner - 7 - qw else: 0)
+            )
+        body.push(" ".repeat(inner))
+        notice := truncation_message(p.truncation)
+        footer_lines := if notice.is_some(): 3 else: 2
+        header := body.len()
+        room := if height > 2 + header + footer_lines: height - 2 - header - footer_lines else: 0
+        cap := if fuzzy: (if notice.is_some(): 11 else: 12) else: 13
+        slots := if room < cap: room else: cap
+        total := p.filtered.len()
+        if p.entries.is_empty():
+            body.push(
+                styled(
+                    pad_to(
+                        if fuzzy: "No Markdown file found in this directory or its subdirectories" else: "No folders or Markdown files here",
+                        inner,
+                    ),
+                    dim,
+                )
+            )
+        else if total == 0:
+            body.push(styled(pad_to("No match for the current query", inner), dim))
+        else:
+            start := if slots == 0 || p.index < slots: 0 else: p.index + 1 - slots
+            end := if start + slots < total: start + slots else: total
+            for k in start..end:
+                entry := p.entries[p.filtered[k]]
+                selected := k == p.index
+                bg := if selected: Style::new().with_bg(theme.inline_code_bg) else: Style::new()
+                base := bg.patch(Style::fg(theme.text))
+                base_style := if selected: base.bold() else: base
+                hit := base_style.patch(Style::fg(theme.heading_1).bold())
+                marker := styled(if selected: "▎ " else: "  ", bg.patch(Style::fg(theme.heading_1)))
+                label := truncate_display_width(entry.label, if inner > 2: inner - 2 else: 0)
+                lw := display_width(label)
+                pad := " ".repeat(if inner > 2 + lw: inner - 2 - lw else: 0)
+                body.push(
+                    marker
+                    + picker_label(label, &p.positions[k], base_style, hit)
+                    + styled(pad, bg),
+                )
+        while body.len() + footer_lines + 2 < height:
+            body.push(" ".repeat(inner))
+        match notice:
+            .Some(text) =>
+                body.push(" ".repeat(inner))
+                body.push(styled(pad_to(text, inner), Style::fg(theme.heading_3)))
+            .None => body.push(" ".repeat(inner))
+        body.push(
+            styled(
+                pad_to(picker_footer(self.has_content, fuzzy), inner),
+                Style::fg(theme.code_label),
+            ),
+        )
+        title := "─ Files "
+        let mut rows: List[string] = [
+            styled(
+                "┌"
+                + title
+                + "─".repeat(
+                    if width > 2 + display_width(title): width - 2 - display_width(title) else: 0
+                )
+                + "┐",
+                border,
+            )
+        ]
+        for line in body:
+            rows.push(styled("│", border) + " " + line + " " + styled("│", border))
+        rows.push(styled("└" + "─".repeat(if width > 2: width - 2 else: 0) + "┘", border))
+        left := if self.cols > width: (self.cols - width) / 2 else: 0
+        top := if self.body_rows() > rows.len(): (self.body_rows() - rows.len()) / 2 else: 0
+        (rows, top, left)
+
     fn toc_rows(&self, theme: &MarkdownTheme) -> List[string]:
         width := TOC_WIDTH()
         entries := self.nav_entries()
@@ -686,6 +896,10 @@ impl Viewer:
                 else:
                     _ := clip_line(out, &line, width)
             out.push(ESC() + "K")
+        if self.picker.is_some():
+            let (popup, top, left) = self.picker_popup(theme)
+            for (k, row) in popup.iter().enumerate():
+                out.push(ESC() + "${top + k + 1};${left + 1}H" + row)
         if self.mode == .Help:
             popup := self.help_box(theme)
             box_w := 36
@@ -706,32 +920,73 @@ fn mtime!(path: string) -> Timestamp? $ FsRead:
         .Ok(.Some(entry)) => entry.modified
         _ => .None
 
-## Show `doc` full screen until the user quits. `path` ("" for stdin) is
-## watched for changes when watch mode is on.
-pub fn run!(
-    doc: Doc,
-    view: View,
-    title: string,
-    path: string,
-    max_width: usize? = .None,
-) -> void $ FsRead + Terminal:
+## How the viewer starts: with a document, or in the file picker.
+pub struct Start:
+    pub doc: Doc? = .None
+    pub title: string = ""
+    ## The document's file ("" for stdin), watched in watch mode.
+    pub path: string = ""
+    ## Open this picker first; without a document the fuzzy picker opens.
+    pub picker: PickMode? = .None
+    ## The folder the pickers open on.
+    pub picker_dir: string = "."
+    ## A query typed into the fuzzy picker in advance.
+    pub query: string = ""
+    ## Extensions the pickers list besides Markdown.
+    pub extras: List[string] = []
+    pub max_width: usize? = .None
+
+fn open_picker!(
+    mode: PickMode,
+    dir: string,
+    extras: &List[string],
+    query: string,
+) -> Result[Picker, string] $ FsRead:
+    match mode:
+        .Browser => .Ok(Picker::new(.Browser, dir, browse!(dir, extras)?, .None))
+        .Fuzzy =>
+            let (entries, truncated) = index!(dir, extras)?
+            let mut p = Picker::new(.Fuzzy, dir, entries, truncated)
+            for c in query.chars():
+                p.push_query(c)
+            .Ok(p)
+
+fn file_name(path: string) -> string:
+    Path(path).file_name().unwrap_or(path)
+
+## Show the document (or the picker) full screen until the user quits.
+pub fn run!(start: Start, view: View) -> void $ FsRead + Terminal:
     term := $.use(Terminal)
-    let mut viewer = Viewer { title: title, path: path, max_width: max_width }
+    let mut viewer = Viewer { title: start.title, path: start.path, max_width: start.max_width }
     let (cols, rows) = split_size(term.size())
     viewer.cols = cols
     viewer.rows = rows
-    let current = doc
-    let (lines, toc) = document_lines(&current, &view, viewer.content_width())
-    viewer.set_lines(lines, toc)
+    let current: Doc? = start.doc
+    match current:
+        .Some(doc) =>
+            let (lines, toc) = document_lines(&doc, &view, viewer.content_width())
+            viewer.set_lines(lines, toc)
+        .None => viewer.has_content = false
+    let first_picker: PickMode? = if current.is_none():
+        .Some(start.picker.unwrap_or(.Fuzzy))
+    else:
+        start.picker
+    match first_picker:
+        .Some(mode) =>
+            match open_picker!(mode, start.picker_dir, &start.extras, start.query):
+                .Ok(p) => viewer.picker = .Some(p)
+                .Err(error) => viewer.say("Cannot open ${start.picker_dir}: $error")
+        .None => pass
     _ := term.screen(true, viewer.mouse)
     _ := term.write(viewer.frame(&view.theme.markdown))
-    let modified: Timestamp? = if path == "": .None else: mtime!(path)
+    let modified: Timestamp? = if viewer.path == "": .None else: mtime!(viewer.path)
     let ticks = 0
     while true:
         let dirty = false
         let rerender = false
         let reload = false
         let quit = false
+        let load: string? = .None
         for key in parse_keys(term.read!(250)):
             match viewer.handle(key):
                 .Quit => quit = true
@@ -741,34 +996,72 @@ pub fn run!(
                 .Mouse(on) =>
                     _ := term.screen(true, on)
                     dirty = true
+                .OpenPicker(mode) =>
+                    match open_picker!(mode, start.picker_dir, &start.extras, ""):
+                        .Ok(p) => viewer.picker = .Some(p)
+                        .Err(error) => viewer.say("Cannot open ${start.picker_dir}: $error")
+                    dirty = true
+                .Browse(dir) =>
+                    match browse!(dir, &start.extras):
+                        .Ok(entries) =>
+                            viewer.picker = .Some(Picker::new(.Browser, dir, entries, .None))
+                        .Err(error) => viewer.say("Cannot open $dir: $error")
+                    dirty = true
+                .Open(path) => load = .Some(path)
                 .Nothing => pass
-            if quit:
+            if quit || load.is_some():
                 break
         if quit:
             break
+        match load:
+            .Some(path) =>
+                match read_text!(Path(path)):
+                    .Ok(text) =>
+                        ext := Path(path).extension().unwrap_or("")
+                        current = .Some(
+                            if is_diff_input(ext, false, text):
+                                Doc.Diff(text)
+                            else:
+                                Doc.Markdown(text, ext)
+                        )
+                        viewer.title = file_name(path)
+                        viewer.path = path
+                        viewer.top = 0
+                        viewer.has_content = true
+                        viewer.picker = .None
+                        modified = mtime!(path)
+                        rerender = true
+                    .Err(error) =>
+                        viewer.say("Cannot open $path: $error")
+                        dirty = true
+            .None => pass
         if term.resized():
             let (c, r) = split_size(term.size())
             viewer.cols = c
             viewer.rows = r
             rerender = true
         ticks += 1
-        if viewer.watch && ticks % 4 == 0:
-            now := mtime!(path)
+        if viewer.watch && viewer.path != "" && ticks % 4 == 0:
+            now := mtime!(viewer.path)
             if now != modified:
                 modified = now
                 reload = true
-        if reload && path != "":
-            match read_text!(Path(path)):
+        if reload && viewer.path != "":
+            match read_text!(Path(viewer.path)):
                 .Ok(text) =>
                     current = match current:
-                        .Markdown(_, ext) => Doc.Markdown(text, ext)
-                        .Diff(_) => Doc.Diff(text)
+                        .Some(.Diff(_)) => .Some(Doc.Diff(text))
+                        .Some(.Markdown(_, ext)) => .Some(Doc.Markdown(text, ext))
+                        .None => .None
                     viewer.say("Reloaded")
                     rerender = true
                 .Err(error) => viewer.say("Cannot reload: $error")
         if rerender:
-            let (fresh, entries) = document_lines(&current, &view, viewer.content_width())
-            viewer.set_lines(fresh, entries)
+            match current:
+                .Some(doc) =>
+                    let (fresh, entries) = document_lines(&doc, &view, viewer.content_width())
+                    viewer.set_lines(fresh, entries)
+                .None => pass
             dirty = true
         if viewer.tick():
             dirty = true
@@ -778,6 +1071,7 @@ pub fn run!(
 
 tests:
     use pkg.theme.{base_dark_markdown}
+    use pkg.picker.Entry
 
     fn bytes(text: string) -> List[u8]:
         text.bytes().collect()
@@ -845,6 +1139,49 @@ tests:
         # at line 20 ([2/11]), and each n steps on although the view cannot
         # scroll below line 20.
         assert_equal(v.flash, "[4/11] line 2")
+
+    fn picker_viewer(mode: PickMode, has_content: bool) -> Viewer:
+        use_entries := [
+            Entry::new("..", "/"),
+            Entry::new("docs/", "/r/docs"),
+            Entry::new("README.md", "/r/README.md"),
+            Entry::new("guide.md", "/r/guide.md"),
+        ]
+        let mut v = viewer_with(5)
+        v.rows = 30
+        v.cols = 100
+        v.has_content = has_content
+        v.picker = .Some(Picker::new(mode, "/r", use_entries, .None))
+        v
+
+    it("opens pickers from the viewer"):
+        let mut v = viewer_with(5)
+        assert_equal(v.handle(.Ctrl(112)), Effect.OpenPicker(.Fuzzy))
+        assert_equal(v.handle(.Char('P')), Effect.OpenPicker(.Browser))
+
+    it("filters, clears and closes the fuzzy picker"):
+        let mut v = picker_viewer(.Fuzzy, true)
+        for key in parse_keys(bytes("gui")):
+            _ := v.handle(key)
+        assert_equal(v.handle(.Enter), Effect.Open("/r/guide.md"))
+        _ := v.handle(.Esc)
+        assert_equal(v.picker.map(fn(p): p.query), .Some(""))
+        _ := v.handle(.Esc)
+        assert(v.picker.is_none())
+
+    it("browses folders and quits without a document"):
+        let mut v = picker_viewer(.Browser, false)
+        _ := v.handle(.Char('j'))
+        assert_equal(v.handle(.Enter), Effect.Browse("/r/docs"))
+        assert_equal(v.handle(.Backspace), Effect.Browse("/"))
+        assert_equal(v.handle(.Char('q')), Effect.Quit)
+
+    it("draws the picker popup"):
+        v := picker_viewer(.Fuzzy, true)
+        frame := v.frame(&base_dark_markdown())
+        assert(frame.contains("Open a Markdown file"))
+        assert(frame.contains("README.md"))
+        assert(frame.contains("ctrl+c close"))
 
     it("goes to a line"):
         let mut v = viewer_with(30)

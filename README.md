@@ -22,6 +22,9 @@ hd run build      # tasks/build.hd compiles native/<target-triple>/libleaf_term.
 ## Run
 
 ```sh
+hd run                                   # fuzzy file picker on the current folder
+hd run -- docs/                          # picker on a folder (--picker for the browser)
+hd run -- --fuzzy guide                  # fuzzy picker with a query typed in advance
 hd run -- README.md                      # full-screen viewer in a terminal
 hd run -- --inline README.md             # print instead; width from --width / LEAF_WIDTH / COLUMNS / 80
 hd run -- --inline plain:60 README.md    # Leaf's inline spec: [ansi|plain][:<width>]
@@ -43,12 +46,16 @@ hd run -- changes.patch                  # .diff/.patch files render as a diff
 | `/`, Ctrl+F | find; `n`/`N` next / previous | `M` | toggle mouse capture |
 | `:`, Ctrl+L | go to line | `w` / `r` | watch mode / reload |
 | `p` | show the file path | `?` | help |
+| Ctrl+P | fuzzy file picker | `P` | file browser picker |
 | `q`, Ctrl+C | quit | | |
 
 Input comes from `/dev/tty`, so `cat notes.md | hd run --` is still
 interactive. The terminal is restored on exit, on a crash and on
-SIGTERM/SIGHUP. Not yet ported from Leaf: the file pickers, opening an
-editor, link and code-block selection and copying, and the theme picker.
+SIGTERM/SIGHUP. In the pickers: type to filter (fuzzy), arrows or Ctrl+J/K
+to move, Enter to open, Backspace for the parent folder (browser), Esc to
+clear the query or close. Not yet ported from Leaf: the history picker,
+the theme and editor pickers, opening an editor, and link and code-block
+selection and copying.
 
 It reads Leaf's own `config.toml` (`$XDG_CONFIG_HOME/leaf/` or
 `~/.config/leaf/`), custom theme files, and the `LEAF_*` environment

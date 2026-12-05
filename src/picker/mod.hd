@@ -1,0 +1,391 @@
+## The file picker (Leaf's `app/file_picker.rs`, `fuzzy.rs`, `io_picker.rs`):
+## a browser over one directory, or a fuzzy finder over a directory tree.
+
+use std.fs.{EntryKind, FsRead, list_dir}
+use std.path.Path
+
+fn MAX_DIRS() -> usize:
+    5000
+
+fn MAX_FILES() -> usize:
+    10000
+
+fn IGNORED_DIRS() -> List[string]:
+    [
+        ".git",
+        "node_modules",
+        "target",
+        ".venv",
+        "venv",
+        "vendor",
+        "var",
+        "dist",
+        "build",
+        ".next",
+        ".cache",
+    ]
+
+@derive(Eq, Debug)
+pub enum Mode:
+    Browser
+    Fuzzy
+
+## Why the fuzzy index stopped early.
+@derive(Eq, Debug)
+pub enum Truncation:
+    Directory
+    File
+
+pub fn truncation_message(t: Truncation?) -> string?:
+    match t:
+        .Some(.Directory) => .Some("Indexing limited: directory limit reached")
+        .Some(.File) => .Some("Indexing limited: file limit reached")
+        .None => .None
+
+## One row of the picker: `label` is shown, `path` is opened.
+@derive(Eq, Debug)
+pub struct Entry:
+    pub label: string
+    pub path: string
+    label_lower: string
+    file_name_lower: string
+    ## The label's characters before the file name.
+    file_name_offset: usize
+    depth: usize
+
+impl Entry:
+    pub fn new(label: string, path: string) -> Entry:
+        let name_start = 0
+        for (i, c) in label.char_indices():
+            if c == '/':
+                name_start = i + 1
+        let file_name = label.slice(name_start, label.len())
+        Entry {
+            label: label,
+            path: path,
+            label_lower: label.lower(),
+            file_name_lower: file_name.lower(),
+            file_name_offset: label.slice(0, name_start).chars().count(),
+            depth: label.count("/"),
+        }
+
+    ## A folder row in the browser ("..", or a name ending in "/").
+    pub fn is_dir(&self) -> bool:
+        self.label == ".." || self.label.ends_with("/")
+
+fn is_markdown(ext: string) -> bool:
+    match ext.lower():
+        "md" => true
+        "markdown" => true
+        "mdown" => true
+        "mkd" => true
+        _ => false
+
+## Markdown files, and the `extras` extensions from the config.
+pub fn accepted(name: string, extras: &List[string]) -> bool:
+    let .Some(dot) = name.rfind(".") else:
+        return false
+    ext := name.slice(dot + 1, name.len())
+    if is_markdown(ext):
+        return true
+    for extra in extras:
+        if extra.lower() == ext.lower():
+            return true
+    false
+
+fn parent_of(dir: string) -> string?:
+    if dir == "/" || dir == "":
+        return .None
+    match Path(dir).parent():
+        .Some(p) =>
+            text := "$p"
+            .Some(if text == "": "/" else: text)
+        .None => .None
+
+fn join(dir: string, name: string) -> string:
+    if dir.ends_with("/"): dir + name else: dir + "/" + name
+
+## The browser's rows for `dir`: "..", folders, then accepted files, each
+## group sorted by name.
+pub fn browse!(dir: string, extras: &List[string]) -> Result[List[Entry], string] $ FsRead:
+    let mut out: List[Entry] = []
+    match parent_of(dir):
+        .Some(parent) => out.push(Entry::new("..", parent))
+        .None => pass
+    entries := match list_dir!(Path(dir)):
+        .Ok(found) => found
+        .Err(error) => return .Err("$error")
+    let mut dirs: List[Entry] = []
+    let mut files: List[Entry] = []
+    for entry in entries:
+        name := entry.path.file_name().unwrap_or("")
+        match entry.kind:
+            .Directory => dirs.push(Entry::new("$name/", join(dir, name)))
+            .File =>
+                if accepted(name, extras):
+                    files.push(Entry::new(name, join(dir, name)))
+            _ => pass
+    dirs.sort_by_key(fn(e): e.label_lower)
+    files.sort_by_key(fn(e): e.label_lower)
+    out.extend(dirs)
+    out.extend(files)
+    .Ok(out)
+
+# Leaf's order: entries whose first component is hidden come first, then
+# by lowercase label.
+fn sort_key(label_lower: string) -> string:
+    first := label_lower.split("/").next().unwrap_or(label_lower)
+    (if first.starts_with("."): "0" else: "1") + label_lower
+
+## Every accepted file under `dir`, depth first, skipping build and VCS
+## folders, with Leaf's directory and file limits.
+pub fn index!(
+    dir: string,
+    extras: &List[string],
+) -> Result[(List[Entry], Truncation?), string] $ FsRead:
+    let mut out: List[Entry] = []
+    let mut stack: List[string] = [dir]
+    let visited = 0
+    let indexed = 0
+    let truncated: Truncation? = .None
+    prefix := if dir.ends_with("/"): dir else: dir + "/"
+    while stack.len() > 0:
+        if visited >= MAX_DIRS():
+            truncated = .Some(.Directory)
+            break
+        let .Some(current) = stack.pop() else:
+            break
+        visited += 1
+        entries := match list_dir!(Path(current)):
+            .Ok(found) => found
+            .Err(error) =>
+                if current == dir:
+                    return .Err("$error")
+                continue
+        let mut dirs: List[string] = []
+        let mut files: List[Entry] = []
+        for entry in entries:
+            name := entry.path.file_name().unwrap_or("")
+            full := join(current, name)
+            match entry.kind:
+                .Directory =>
+                    if !IGNORED_DIRS().contains(&name):
+                        dirs.push(full)
+                .File =>
+                    if accepted(name, extras):
+                        if indexed >= MAX_FILES():
+                            truncated = .Some(.File)
+                            break
+                        label := full.strip_prefix(prefix).unwrap_or(full)
+                        files.push(Entry::new(label, full))
+                        indexed += 1
+                _ => pass
+        files.sort_by_key(fn(e): sort_key(e.label_lower))
+        out.extend(files)
+        if truncated.is_some():
+            break
+        dirs.sort_by_key(fn(d): sort_key((*d).strip_prefix(prefix).unwrap_or(*d).lower()))
+        dirs.reverse()
+        stack.extend(dirs)
+    .Ok((out, truncated))
+
+# ---- fuzzy matching ----
+
+fn is_boundary(chars: &List[char], pos: usize) -> bool:
+    if pos == 0:
+        return true
+    c := chars[pos - 1]
+    c == '-' || c == '_' || c == '.' || c == ' '
+
+## Leaf's score for `query` in `candidate` (lower is better) and the
+## matched character positions, or nothing when it does not match.
+pub fn component_match(candidate: string, query: string) -> (usize, List[usize])?:
+    let chars: List[char] = candidate.chars().collect()
+    let q: List[char] = query.chars().collect()
+    len_diff := if chars.len() > q.len(): chars.len() - q.len() else: 0
+    match candidate.find(query):
+        .Some(byte) =>
+            start := candidate.slice(0, byte).chars().count()
+            prefix_bonus := if start == 0: 80 else: 0
+            boundary_bonus := if is_boundary(&chars, start): 40 else: 0
+            raw := start * 10 + len_diff
+            score := if raw > prefix_bonus + boundary_bonus:
+                raw - prefix_bonus - boundary_bonus
+            else:
+                0
+            return .Some((score, [for i in start..start + q.len() => i]))
+        .None => pass
+    let mut positions: List[usize] = []
+    let from = 0
+    for needle in q:
+        let found: usize? = .None
+        for i in from..chars.len():
+            if chars[i] == needle:
+                found = .Some(i)
+                break
+        let .Some(at) = found else:
+            return .None
+        positions.push(at)
+        from = at + 1
+    first := positions[0]
+    last := positions[positions.len() - 1]
+    let gaps = 0
+    for k in 1..positions.len():
+        gaps += positions[k] - positions[k - 1] - 1
+    prefix_bonus := if first == 0: 80 else: 0
+    boundary_bonus := if is_boundary(&chars, first): 40 else: 0
+    raw := 1000 + gaps * 120 + first * 10 + (last - first) + len_diff
+    score := if raw > prefix_bonus + boundary_bonus: raw - prefix_bonus - boundary_bonus else: 0
+    .Some((score, positions))
+
+fn fuzzy_match(entry: &Entry, query: string) -> (usize, List[usize])?:
+    if query.is_empty():
+        return .Some((0, []))
+    match component_match(entry.file_name_lower, query):
+        .Some((score, positions)) =>
+            .Some((score, [for p in positions => p + entry.file_name_offset]))
+        .None => .None
+
+# ---- state ----
+
+# score, then depth, file name, label and index
+fn compare_scored(
+    a: &(usize, usize, usize, string, string, List[usize]),
+    b: &(usize, usize, usize, string, string, List[usize]),
+) -> Ordering:
+    let o = a._0.cmp(&b._0)
+    if o != .Equal:
+        return o
+    o = a._1.cmp(&b._1)
+    if o != .Equal:
+        return o
+    o = a._3.cmp(&b._3)
+    if o != .Equal:
+        return o
+    o = a._4.cmp(&b._4)
+    if o != .Equal:
+        return o
+    a._2.cmp(&b._2)
+
+## An open picker.
+pub struct Picker:
+    pub mode: Mode
+    pub dir: string
+    pub entries: List[Entry] = []
+    pub filtered: List[usize] = []
+    pub positions: List[List[usize]] = []
+    pub index: usize = 0
+    pub query: string = ""
+    pub truncation: Truncation? = .None
+
+impl Picker:
+    pub fn new(mode: Mode, dir: string, entries: List[Entry], truncation: Truncation?) -> Picker:
+        let mut p = Picker { mode: mode, dir: dir, entries: entries, truncation: truncation }
+        p.refresh()
+        p
+
+    ## Recompute the visible rows for the query, as Leaf orders them: score,
+    ## then depth, file name, label and index.
+    pub fn refresh(&mut self) -> void:
+        query := self.query.trim().lower()
+        if self.mode == .Browser || query.is_empty():
+            self.filtered = [for i in 0..self.entries.len() => i]
+            self.positions = [for _ in 0..self.entries.len() => []]
+            if self.index >= self.filtered.len():
+                self.index = if self.filtered.is_empty(): 0 else: self.filtered.len() - 1
+            return
+        let mut scored: List[(usize, usize, usize, string, string, List[usize])] = []
+        for (i, entry) in self.entries.iter().enumerate():
+            match fuzzy_match(&entry, query):
+                .Some((score, positions)) =>
+                    scored.push(
+                        (
+                            score,
+                            entry.depth,
+                            i,
+                            entry.file_name_lower,
+                            entry.label_lower,
+                            positions,
+                        ),
+                    )
+                .None => pass
+        scored.sort_by(fn(a, b): compare_scored(a, b))
+        self.filtered = [for s in scored => s._2]
+        self.positions = [for s in scored => s._5]
+        if self.filtered.is_empty() || self.index >= self.filtered.len():
+            self.index = 0
+
+    pub fn selected(&self) -> Entry?:
+        let .Some(i) = self.filtered.get(self.index) else:
+            return .None
+        self.entries.get(i)
+
+    pub fn move_down(&mut self) -> void:
+        if self.index + 1 < self.filtered.len():
+            self.index += 1
+
+    pub fn move_up(&mut self) -> void:
+        if self.index > 0:
+            self.index -= 1
+
+    pub fn push_query(&mut self, c: char) -> void:
+        self.query = self.query + "$c"
+        self.index = 0
+        self.refresh()
+
+    pub fn pop_query(&mut self) -> void:
+        match self.query.char_indices().last():
+            .Some((at, _)) => self.query = self.query.slice(0, at)
+            .None => pass
+        self.refresh()
+
+    pub fn clear_query(&mut self) -> void:
+        self.query = ""
+        self.index = 0
+        self.refresh()
+
+tests:
+    fn entries(labels: List[string]) -> List[Entry]:
+        [for l in labels => Entry::new(l, "/root/$l")]
+
+    it("accepts Markdown and configured extras"):
+        assert(accepted("a.md", &[]))
+        assert(accepted("A.MARKDOWN", &[]))
+        assert(!accepted("main.rs", &[]))
+        assert(accepted("main.rs", &["rs"]))
+        assert(!accepted("Makefile", &["rs"]))
+
+    it("scores substring, prefix and boundary matches like Leaf"):
+        assert_equal(component_match("readme.md", "read"), .Some((0, [0, 1, 2, 3])))
+        # Values from Leaf's own fuzzy_component_match: bonuses saturate at 0.
+        assert_equal(component_match("my-readme.md", "read"), .Some((0, [3, 4, 5, 6])))
+        assert_equal(component_match("readme.md", "rdm"), .Some((1130, [0, 3, 4])))
+        assert_equal(component_match("readme.md", "xyz"), .None)
+
+    it("filters and orders by score, depth and name"):
+        let mut p = Picker::new(
+            .Fuzzy,
+            "/root",
+            entries(["docs/guide.md", "README.md", "notes/readme-old.md", "a/b/readme.md"]),
+            .None,
+        )
+        for c in "readme".chars():
+            p.push_query(c)
+        labels := [for i in p.filtered => p.entries[i].label]
+        # All three score 0; depth breaks the tie (Leaf's order).
+        assert_equal(labels, ["README.md", "notes/readme-old.md", "a/b/readme.md"])
+        assert_equal(p.positions[2], [4, 5, 6, 7, 8, 9])
+        p.pop_query()
+        assert_equal(p.query, "readm")
+        p.clear_query()
+        assert_equal(p.filtered.len(), 4)
+
+    it("moves within the list"):
+        let mut p = Picker::new(.Browser, "/root", entries(["..", "x/", "a.md"]), .None)
+        p.move_up()
+        assert_equal(p.index, 0)
+        p.move_down()
+        p.move_down()
+        p.move_down()
+        assert_equal(p.selected().map(fn(e): e.label), .Some("a.md"))
+        assert(Entry::new("x/", "/root/x").is_dir())

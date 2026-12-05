@@ -20,7 +20,8 @@ use pkg.diff.{
 }
 use pkg.style.Format
 use pkg.term.Terminal
-use pkg.tui.run
+use pkg.picker.Mode as PickMode
+use pkg.tui.{Start, run}
 use std.cli.{Arg, ArgParser, Args, Parsed, args}
 use std.console.{ConsoleInput, eprintln, print, read_all}
 use std.fs.{FsRead, read_text, stat}
@@ -52,6 +53,9 @@ struct Cli:
     version: bool = false
     diff: DiffSpec? = .None
     diff_spec_explicit: bool = false
+    picker: bool = false
+    fuzzy: bool = false
+    fuzzy_query: string? = .None
     inline_given: bool = false
 
 fn all_digits(s: string) -> bool:
@@ -133,6 +137,20 @@ fn parser() -> *mut ArgParser:
                 help: "the --diff source; `--diff SPEC` is rewritten to this",
             },
         )
+        .arg(Arg { name: "picker", kind: .Flag, help: "open the file browser picker" })
+        .arg(
+            Arg {
+                name: "fuzzy",
+                kind: .Flag,
+                help: "open the fuzzy file picker: --fuzzy [KEYWORD]",
+            },
+        )
+        .arg(
+            Arg {
+                name: "fuzzy-query",
+                help: "the --fuzzy keyword; `--fuzzy KEYWORD` is rewritten to this",
+            },
+        )
         .arg(
             Arg {
                 name: "toc",
@@ -168,6 +186,19 @@ fn rewrite_diff_args(argv: List[string]) -> List[string]:
                         out.push(next)
                         i += 1
                 .None => pass
+        else if a == "--fuzzy":
+            out.push("--fuzzy")
+            match argv.get(i + 1):
+                .Some(next) =>
+                    if !next.starts_with("-"):
+                        out.push("--fuzzy-query")
+                        out.push(next)
+                        i += 1
+                .None => pass
+        else if a.starts_with("--fuzzy="):
+            out.push("--fuzzy")
+            out.push("--fuzzy-query")
+            out.push(a.slice(8, a.len()))
         else if a.starts_with("--diff="):
             out.push("--diff")
             out.push("--diff-spec")
@@ -177,6 +208,15 @@ fn rewrite_diff_args(argv: List[string]) -> List[string]:
         i += 1
     out
 
+## Leaf's fuzzy keyword: 1 to 15 of [A-Za-z0-9._-].
+fn is_valid_fuzzy_query(text: string) -> bool:
+    if text.is_empty() || text.chars().count() > 15:
+        return false
+    for c in text.chars():
+        if !((c.to_u32() < 128 && c.is_alphanumeric()) || c == '_' || c == '-' || c == '.'):
+            return false
+    true
+
 ## Turn parsed arguments into options. Leaf's `--inline FILE` (no spec) still works:
 ## a value that is not a spec is taken as the file.
 fn cli_from(parsed: Parsed) -> Result[Cli, string]:
@@ -185,6 +225,16 @@ fn cli_from(parsed: Parsed) -> Result[Cli, string]:
         cli.code_line_numbers = .Some(false)
     cli.version = parsed.flag("version")
     cli.toc = parsed.flag("toc")
+    cli.picker = parsed.flag("picker")
+    cli.fuzzy = parsed.flag("fuzzy")
+    match parsed.value("fuzzy-query"):
+        .Some(q) =>
+            if !is_valid_fuzzy_query(q):
+                return .Err(
+                    "--fuzzy: invalid value '$q'\n       allowed: [A-Za-z0-9._-], max 15 chars",
+                )
+            cli.fuzzy_query = .Some(q)
+        .None => pass
     cli.inline_given = parsed.value("inline").is_some()
     match parsed.value("inline"):
         .Some(spec) =>
@@ -212,6 +262,27 @@ fn non_empty(v: string?) -> string?:
         .Some(s) =>
             if s.is_empty(): .None else: .Some(s)
         .None => .None
+
+@derive(Eq, Debug)
+enum PathKind:
+    Missing
+    Directory
+    File
+
+fn path_kind!(path: string) -> PathKind $ FsRead:
+    match stat!(Path(path)):
+        .Ok(.Some(entry)) =>
+            match entry.kind:
+                .Directory => .Directory
+                _ => .File
+        _ => .Missing
+
+## `path` made absolute against the working directory `cwd`.
+fn absolute(path: string, cwd: string) -> string:
+    if path.starts_with("/"):
+        return path
+    rest := path.strip_prefix("./").unwrap_or(path)
+    if rest == "." || rest == "": cwd else: cwd + "/" + rest.strip_suffix("/").unwrap_or(rest)
 
 fn fail(message: string) -> ExitCode $ Console:
     eprintln("Error: $message")
@@ -273,11 +344,48 @@ pub fn main!() -> ExitCode $ Args + Console + ConsoleInput + FsRead + Env + Proc
                 .Ok(text) => text
                 .Err(message) => return fail(message)
             if interactive:
-                run!(Doc.Diff(src), view, "git diff", "", max_width)
+                run!(
+                    Start { doc: .Some(Doc.Diff(src)), title: "git diff", max_width: max_width },
+                    view,
+                )
             else:
                 print(render_diff_inline(src, &resolved.diff, width, format, line_numbers))
             return ExitCode(0)
         .None => pass
+    cwd := non_empty(env("PWD")).unwrap_or(".")
+    base := Start { picker_dir: cwd, extras: config.extras, max_width: max_width }
+    mode := if cli.picker: PickMode.Browser else: PickMode.Fuzzy
+    keyword := cli.fuzzy_query.unwrap_or("")
+    # Leaf's start: a folder, a keyword, --picker/--fuzzy, or a terminal with
+    # no input opens a picker; a file opens the viewer.
+    if interactive:
+        match cli.file:
+            .Some(arg) =>
+                if arg != "-":
+                    match path_kind!(arg):
+                        .Directory =>
+                            run!(
+                                Start {
+                                    ...base,
+                                    picker: .Some(mode),
+                                    picker_dir: absolute(arg, cwd),
+                                    query: keyword,
+                                },
+                                view,
+                            )
+                            return ExitCode(0)
+                        .File =>
+                            if cli.picker:
+                                return fail("--picker cannot be combined with a file path")
+                        .Missing =>
+                            if is_valid_fuzzy_query(arg):
+                                run!(Start { ...base, picker: .Some(.Fuzzy), query: arg }, view)
+                                return ExitCode(0)
+                            return fail("Not a valid file, directory or keyword: $arg")
+            .None =>
+                if cli.picker || cli.fuzzy || $.use(Terminal).is_tty(0):
+                    run!(Start { ...base, picker: .Some(mode), query: keyword }, view)
+                    return ExitCode(0)
     let (src, ext) = match cli.file:
         .Some(path) =>
             if path == "-":
@@ -295,7 +403,15 @@ pub fn main!() -> ExitCode $ Args + Console + ConsoleInput + FsRead + Env + Proc
         path := cli.file.unwrap_or("-")
         title := if path == "-": "stdin" else: Path(path).file_name().unwrap_or(path)
         doc := if is_diff: Doc.Diff(src) else: Doc.Markdown(src, ext)
-        run!(doc, view, title, if path == "-": "" else: path, max_width)
+        run!(
+            Start {
+                ...base,
+                doc: .Some(doc),
+                title: title,
+                path: if path == "-": "" else: absolute(path, cwd)
+            },
+            view,
+        )
         return ExitCode(0)
     if is_diff:
         print(render_diff_inline(src, &resolved.diff, width, format, line_numbers))
@@ -328,6 +444,20 @@ tests:
         assert_equal(cli_of(["--inline", "a.md"]).map(fn(c): c.file), .Ok(.Some("a.md")))
         assert_equal(cli_of(["--width", "5"]).map(fn(c): c.width), .Ok(.Some(20)))
         assert(cli_of(["--bogus"]).is_err())
+
+    it("parses --picker and --fuzzy KEYWORD like Leaf"):
+        assert_equal(
+            cli_of(["--fuzzy", "read"]).map(fn(c): (c.fuzzy, c.fuzzy_query)),
+            .Ok((true, .Some("read"))),
+        )
+        assert_equal(
+            cli_of(["--fuzzy", "--width", "50"]).map(fn(c): (c.fuzzy, c.fuzzy_query)),
+            .Ok((true, .None)),
+        )
+        assert(cli_of(["--fuzzy", "a/b"]).is_err())
+        assert_equal(cli_of(["--picker"]).map(fn(c): c.picker), .Ok(true))
+        assert(is_valid_fuzzy_query("notes_2024.md"))
+        assert(!is_valid_fuzzy_query("thisistoolongforleaf"))
 
     it("parses --diff with and without a spec"):
         assert_equal(
