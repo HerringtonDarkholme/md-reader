@@ -137,57 +137,78 @@ fn sort_key(label_lower: string) -> string:
     first := label_lower.split("/").next().unwrap_or(label_lower)
     (if first.starts_with("."): "0" else: "1") + label_lower
 
-## Every accepted file under `dir`, depth first, skipping build and VCS
-## folders, with Leaf's directory and file limits.
-pub fn index!(
-    dir: string,
-    extras: &List[string],
-) -> Result[(List[Entry], Truncation?), string] $ FsRead:
-    let mut out: List[Entry] = []
-    let mut stack: List[string] = [dir]
-    let visited = 0
-    let indexed = 0
-    let truncated: Truncation? = .None
-    prefix := if dir.ends_with("/"): dir else: dir + "/"
-    while stack.len() > 0:
-        if visited >= MAX_DIRS():
-            truncated = .Some(.Directory)
-            break
-        let .Some(current) = stack.pop() else:
-            break
-        visited += 1
-        entries := match list_dir!(Path(current)):
-            .Ok(found) => found
-            .Err(error) =>
-                if current == dir:
-                    return .Err("$error")
-                continue
-        let mut dirs: List[string] = []
-        let mut files: List[Entry] = []
-        for entry in entries:
-            name := entry.path.file_name().unwrap_or("")
-            full := join(current, name)
-            match entry.kind:
-                .Directory =>
-                    if !IGNORED_DIRS().contains(&name):
-                        dirs.push(full)
-                .File =>
-                    if accepted(name, extras):
-                        if indexed >= MAX_FILES():
-                            truncated = .Some(.File)
-                            break
-                        label := full.strip_prefix(prefix).unwrap_or(full)
-                        files.push(Entry::new(label, full))
-                        indexed += 1
-                _ => pass
-        files.sort_by_key(fn(e): sort_key(e.label_lower))
-        out.extend(files)
-        if truncated.is_some():
-            break
-        dirs.sort_by_key(fn(d): sort_key((*d).strip_prefix(prefix).unwrap_or(*d).lower()))
-        dirs.reverse()
-        stack.extend(dirs)
-    .Ok((out, truncated))
+## The fuzzy index built a batch of folders at a time, so the viewer can keep
+## handling keys while it runs: depth first, skipping build and VCS folders,
+## with Leaf's directory and file limits.
+pub struct Indexer:
+    dir: string
+    prefix: string
+    extras: List[string]
+    stack: List[string]
+    pub entries: List[Entry] = []
+    visited: usize = 0
+    indexed: usize = 0
+    pub truncated: Truncation? = .None
+    pub done: bool = false
+
+impl Indexer:
+    pub fn new(dir: string, extras: List[string]) -> Indexer:
+        Indexer { dir: dir, prefix: if dir.ends_with("/"): dir else: dir + "/", extras: extras, stack: [dir] }
+
+    ## Index up to `budget` folders; an error only for the root folder.
+    pub fn step!(&mut self, budget: usize) -> Result[void, string] $ FsRead:
+        let left = budget
+        while left > 0 && !self.done:
+            left -= 1
+            if self.visited >= MAX_DIRS():
+                self.truncated = .Some(.Directory)
+                self.done = true
+                break
+            let .Some(current) = self.stack.pop() else:
+                self.done = true
+                break
+            self.visited += 1
+            entries := match list_dir!(Path(current)):
+                .Ok(found) => found
+                .Err(error) =>
+                    if current == self.dir:
+                        self.done = true
+                        return .Err("$error")
+                    continue
+            let mut dirs: List[string] = []
+            let mut files: List[Entry] = []
+            for entry in entries:
+                name := entry.path.file_name().unwrap_or("")
+                full := join(current, name)
+                match entry.kind:
+                    .Directory =>
+                        if !IGNORED_DIRS().contains(&name):
+                            dirs.push(full)
+                    .File =>
+                        if accepted(name, &self.extras):
+                            if self.indexed >= MAX_FILES():
+                                self.truncated = .Some(.File)
+                                break
+                            files.push(Entry::new(full.strip_prefix(self.prefix).unwrap_or(full), full))
+                            self.indexed += 1
+                    _ => pass
+            files.sort_by_key(fn(e): sort_key(e.label_lower))
+            self.entries.extend(files)
+            if self.truncated.is_some():
+                self.done = true
+                break
+            prefix := self.prefix
+            dirs.sort_by_key(fn(d): sort_key((*d).strip_prefix(prefix).unwrap_or(*d).lower()))
+            dirs.reverse()
+            self.stack.extend(dirs)
+        .Ok(())
+
+## The whole fuzzy index at once.
+pub fn index!(dir: string, extras: &List[string]) -> Result[(List[Entry], Truncation?), string] $ FsRead:
+    let mut ix = Indexer::new(dir, *extras)
+    while !ix.done:
+        ix.step!(64)?
+    .Ok((ix.entries, ix.truncated))
 
 # ---- fuzzy matching ----
 
@@ -277,6 +298,8 @@ pub struct Picker:
     pub index: usize = 0
     pub query: string = ""
     pub truncation: Truncation? = .None
+    ## Still indexing: the popup says so and only cancel keys work.
+    pub loading: bool = false
 
 impl Picker:
     pub fn new(mode: Mode, dir: string, entries: List[Entry], truncation: Truncation?) -> Picker:

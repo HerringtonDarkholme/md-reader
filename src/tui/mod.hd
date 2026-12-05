@@ -6,7 +6,7 @@
 use pkg.app.{Doc, View, document_lines}
 use pkg.diff.is_diff_input
 use pkg.markdown.{TocEntry, toc_levels}
-use pkg.picker.{Mode as PickMode, Picker, browse, index, truncation_message}
+use pkg.picker.{Indexer, Mode as PickMode, Picker, browse, truncation_message}
 use pkg.style.{BOLD, Line, REVERSED, Span, Style, clip_line, style_escape}
 use pkg.term.{Terminal, split_size}
 use pkg.theme.MarkdownTheme
@@ -517,6 +517,14 @@ impl Viewer:
             return .Nothing
         let mut p = open
         browser := p.mode == .Browser
+        if p.loading:
+            # Leaf's loading state: only cancel keys.
+            return match key:
+                .Ctrl(99) => self.leave_picker()
+                .Ctrl(113) => self.leave_picker()
+                .Ctrl(112) => if self.has_content: self.leave_picker() else: .Nothing
+                .Char('P') => if self.has_content: self.leave_picker() else: .Nothing
+                _ => .Nothing
         let effect = Effect.Redraw
         match key:
             .Char('?') => self.mode = .Help
@@ -712,7 +720,9 @@ impl Viewer:
         cap := if fuzzy: (if notice.is_some(): 11 else: 12) else: 13
         slots := if room < cap: room else: cap
         total := p.filtered.len()
-        if p.entries.is_empty():
+        if p.loading:
+            body.push(styled(pad_to("Indexing markdown files...", inner), dim))
+        else if p.entries.is_empty():
             body.push(
                 styled(
                     pad_to(
@@ -936,20 +946,8 @@ pub struct Start:
     pub extras: List[string] = []
     pub max_width: usize? = .None
 
-fn open_picker!(
-    mode: PickMode,
-    dir: string,
-    extras: &List[string],
-    query: string,
-) -> Result[Picker, string] $ FsRead:
-    match mode:
-        .Browser => .Ok(Picker::new(.Browser, dir, browse!(dir, extras)?, .None))
-        .Fuzzy =>
-            let (entries, truncated) = index!(dir, extras)?
-            let mut p = Picker::new(.Fuzzy, dir, entries, truncated)
-            for c in query.chars():
-                p.push_query(c)
-            .Ok(p)
+fn open_browser!(dir: string, extras: &List[string]) -> Result[Picker, string] $ FsRead:
+    .Ok(Picker::new(.Browser, dir, browse!(dir, extras)?, .None))
 
 fn file_name(path: string) -> string:
     Path(path).file_name().unwrap_or(path)
@@ -971,11 +969,17 @@ pub fn run!(start: Start, view: View) -> void $ FsRead + Terminal:
         .Some(start.picker.unwrap_or(.Fuzzy))
     else:
         start.picker
+    # The fuzzy index is built a batch at a time between key reads.
+    let indexer: Indexer? = .None
+    let pending_query = start.query
     match first_picker:
-        .Some(mode) =>
-            match open_picker!(mode, start.picker_dir, &start.extras, start.query):
+        .Some(.Browser) =>
+            match open_browser!(start.picker_dir, &start.extras):
                 .Ok(p) => viewer.picker = .Some(p)
                 .Err(error) => viewer.say("Cannot open ${start.picker_dir}: $error")
+        .Some(.Fuzzy) =>
+            indexer = .Some(Indexer::new(start.picker_dir, start.extras))
+            viewer.picker = .Some(Picker { mode: .Fuzzy, dir: start.picker_dir, loading: true })
         .None => pass
     _ := term.screen(true, viewer.mouse)
     _ := term.write(viewer.frame(&view.theme.markdown))
@@ -987,7 +991,8 @@ pub fn run!(start: Start, view: View) -> void $ FsRead + Terminal:
         let reload = false
         let quit = false
         let load: string? = .None
-        for key in parse_keys(term.read!(250)):
+        wait := if indexer.is_some(): 10 else: 250
+        for key in parse_keys(term.read!(wait)):
             match viewer.handle(key):
                 .Quit => quit = true
                 .Redraw => dirty = true
@@ -996,10 +1001,15 @@ pub fn run!(start: Start, view: View) -> void $ FsRead + Terminal:
                 .Mouse(on) =>
                     _ := term.screen(true, on)
                     dirty = true
-                .OpenPicker(mode) =>
-                    match open_picker!(mode, start.picker_dir, &start.extras, ""):
+                .OpenPicker(.Browser) =>
+                    match open_browser!(start.picker_dir, &start.extras):
                         .Ok(p) => viewer.picker = .Some(p)
                         .Err(error) => viewer.say("Cannot open ${start.picker_dir}: $error")
+                    dirty = true
+                .OpenPicker(.Fuzzy) =>
+                    indexer = .Some(Indexer::new(start.picker_dir, start.extras))
+                    pending_query = ""
+                    viewer.picker = .Some(Picker { mode: .Fuzzy, dir: start.picker_dir, loading: true })
                     dirty = true
                 .Browse(dir) =>
                     match browse!(dir, &start.extras):
@@ -1013,6 +1023,33 @@ pub fn run!(start: Start, view: View) -> void $ FsRead + Terminal:
                 break
         if quit:
             break
+        # Index a batch; a picker closed while loading drops the index.
+        match indexer:
+            .Some(found) =>
+                still_loading := match viewer.picker:
+                    .Some(p) => p.loading
+                    .None => false
+                if !still_loading:
+                    indexer = .None
+                else:
+                    let mut ix = found
+                    match ix.step!(32):
+                        .Ok(_) =>
+                            if ix.done:
+                                let mut p = Picker::new(.Fuzzy, start.picker_dir, ix.entries, ix.truncated)
+                                for c in pending_query.chars():
+                                    p.push_query(c)
+                                viewer.picker = .Some(p)
+                                indexer = .None
+                                dirty = true
+                            else:
+                                indexer = .Some(ix)
+                        .Err(error) =>
+                            viewer.picker = .None
+                            viewer.say("Cannot open ${start.picker_dir}: $error")
+                            indexer = .None
+                            dirty = true
+            .None => pass
         match load:
             .Some(path) =>
                 match read_text!(Path(path)):
